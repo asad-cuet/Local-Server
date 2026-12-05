@@ -1,122 +1,401 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 
 void main() {
-  runApp(const MyApp());
+  runApp(const DroidFileServerApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class DroidFileServerApp extends StatelessWidget {
+  const DroidFileServerApp({super.key, this.serverControl});
 
-  // This widget is the root of your application.
+  final ServerControl? serverControl;
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
+      title: 'DroidFile Server',
+      debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF176B5B)),
+        useMaterial3: true,
       ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
+      home: ServerDashboard(
+        serverControl: serverControl ?? const MethodChannelServerControl(),
+      ),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
+class ServerStatus {
+  const ServerStatus({
+    required this.status,
+    required this.port,
+    this.ipAddress,
+    this.errorMessage,
+  });
 
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
+  factory ServerStatus.fromMap(Map<Object?, Object?> map) {
+    return ServerStatus(
+      status: map['status'] as String? ?? 'stopped',
+      ipAddress: map['ipAddress'] as String?,
+      port: map['port'] as int? ?? 8080,
+      errorMessage: map['errorMessage'] as String?,
+    );
+  }
 
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
+  final String status;
+  final String? ipAddress;
+  final int port;
+  final String? errorMessage;
 
-  final String title;
+  String? get url => ipAddress == null ? null : 'http://$ipAddress:$port';
 
-  @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  bool get isRunning => status == 'running';
+  bool get isStarting => status == 'starting';
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+abstract interface class ServerControl {
+  Stream<ServerStatus> get statusUpdates;
+  Future<ServerStatus> getServerStatus();
+  Future<ServerStatus> startServer();
+  Future<ServerStatus> stopServer();
+}
 
-  void _incrementCounter() {
-    setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
-    });
+class MethodChannelServerControl implements ServerControl {
+  const MethodChannelServerControl();
+
+  static const _methodChannel = MethodChannel(
+    'com.example.droidfileserver/server',
+  );
+  static const _eventChannel = EventChannel(
+    'com.example.droidfileserver/server_status',
+  );
+
+  @override
+  Stream<ServerStatus> get statusUpdates => _eventChannel
+      .receiveBroadcastStream()
+      .map((event) => ServerStatus.fromMap(event as Map<Object?, Object?>));
+
+  @override
+  Future<ServerStatus> getServerStatus() => _invoke('getServerStatus');
+
+  @override
+  Future<ServerStatus> startServer() => _invoke('startServer');
+
+  @override
+  Future<ServerStatus> stopServer() => _invoke('stopServer');
+
+  Future<ServerStatus> _invoke(String method) async {
+    final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
+      method,
+    );
+    if (result == null) {
+      throw PlatformException(
+        code: 'EMPTY_SERVER_STATUS',
+        message: 'The Android server returned no status.',
+      );
+    }
+    return ServerStatus.fromMap(result);
+  }
+}
+
+class ServerDashboard extends StatefulWidget {
+  const ServerDashboard({super.key, required this.serverControl});
+
+  final ServerControl serverControl;
+
+  @override
+  State<ServerDashboard> createState() => _ServerDashboardState();
+}
+
+class _ServerDashboardState extends State<ServerDashboard> {
+  late ServerStatus _status = const ServerStatus(status: 'stopped', port: 8080);
+  StreamSubscription<ServerStatus>? _statusSubscription;
+  bool _isBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _statusSubscription = widget.serverControl.statusUpdates.listen(
+      _setStatus,
+      onError: _showChannelError,
+    );
+    _refreshStatus();
+  }
+
+  @override
+  void dispose() {
+    _statusSubscription?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refreshStatus() async {
+    try {
+      _setStatus(await widget.serverControl.getServerStatus());
+    } on PlatformException catch (error) {
+      _showMessage(error.message ?? 'Unable to read server status.');
+    } on Exception catch (error) {
+      _showMessage('Unable to read server status: $error');
+    }
+  }
+
+  Future<void> _runAction(Future<ServerStatus> Function() action) async {
+    setState(() => _isBusy = true);
+    try {
+      _setStatus(await action());
+    } on PlatformException catch (error) {
+      _showMessage(error.message ?? 'The server request failed.');
+      await _refreshStatus();
+    } on Exception catch (error) {
+      _showMessage('The server request failed: $error');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  void _setStatus(ServerStatus status) {
+    if (mounted) setState(() => _status = status);
+  }
+
+  void _showChannelError(Object error) {
+    _showMessage('Server status updates failed: $error');
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
+    final isStopped = _status.status == 'stopped';
+    final canStart = isStopped || _status.status == 'error';
+
     return Scaffold(
       appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
+        title: const Text('DroidFile Server'),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh status',
+            onPressed: _isBusy ? null : _refreshStatus,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
       ),
       body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
+          child: ListView(
+            padding: const EdgeInsets.all(20),
+            children: [
+              _buildStatusCard(context),
+              const SizedBox(height: 16),
+              _buildAccessCard(context),
+              const SizedBox(height: 16),
+              _buildQrCard(context),
+              const SizedBox(height: 16),
+              Text(
+                'Browser access uses HTTP Basic Authentication. '
+                'Credentials and traffic are not encrypted on local HTTP; '
+                'use a trusted Wi-Fi network.',
+                style: Theme.of(context).textTheme.bodySmall,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 12,
+                runSpacing: 12,
+                children: [
+                  FilledButton.icon(
+                    onPressed: !_isBusy && canStart
+                        ? () => _runAction(widget.serverControl.startServer)
+                        : null,
+                    icon: const Icon(Icons.play_arrow),
+                    label: const Text('Start Server'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: !_isBusy && !isStopped
+                        ? () => _runAction(widget.serverControl.stopServer)
+                        : null,
+                    icon: const Icon(Icons.stop),
+                    label: const Text('Stop Server'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatusCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final isRunning = _status.isRunning;
+    final isStarting = _status.isStarting;
+    final color = isRunning
+        ? Colors.green
+        : _status.status == 'error'
+        ? theme.colorScheme.error
+        : theme.colorScheme.outline;
+    final statusLabel = switch (_status.status) {
+      'running' => 'Running',
+      'starting' => 'Starting',
+      'stopping' => 'Stopping',
+      'error' => 'Error',
+      _ => 'Stopped',
+    };
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
         child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+            Text('Server status', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Icon(
+                  isRunning ? Icons.check_circle : Icons.circle,
+                  color: color,
+                  size: 18,
+                ),
+                const SizedBox(width: 8),
+                Text(statusLabel, style: theme.textTheme.titleLarge),
+                const Spacer(),
+                if (isStarting || _isBusy)
+                  const SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+              ],
+            ),
+            if (_status.errorMessage case final message?) ...[
+              const SizedBox(height: 12),
+              Text(message, style: TextStyle(color: theme.colorScheme.error)),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAccessCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final address = _status.ipAddress;
+    final url = _status.url;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Browser access', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 12),
+            _InfoRow(
+              label: 'Wi-Fi IP address',
+              value: address ?? 'Connect to Wi-Fi',
+            ),
+            const SizedBox(height: 8),
+            _InfoRow(label: 'Port', value: '${_status.port}'),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: _InfoRow(
+                    label: 'Access URL',
+                    value: url ?? 'Unavailable',
+                  ),
+                ),
+                if (url != null)
+                  IconButton(
+                    tooltip: 'Copy URL',
+                    onPressed: () async {
+                      await Clipboard.setData(ClipboardData(text: url));
+                      if (mounted) _showMessage('Access URL copied.');
+                    },
+                    icon: const Icon(Icons.copy),
+                  ),
+              ],
             ),
           ],
         ),
       ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+    );
+  }
+
+  Widget _buildQrCard(BuildContext context) {
+    final url = _status.url;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          children: [
+            Text(
+              'Open in a browser',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 12),
+            if (url == null)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 20),
+                child: Text('Connect to Wi-Fi to show the access QR code.'),
+              )
+            else ...[
+              QrImageView(
+                data: url,
+                size: 188,
+                backgroundColor: Colors.white,
+                semanticsLabel: 'QR code for $url',
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _status.isRunning
+                    ? 'Scan the code, then enter the server credentials.'
+                    : 'Start the server before opening this address.',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ],
+        ),
       ),
+    );
+  }
+}
+
+class _InfoRow extends StatelessWidget {
+  const _InfoRow({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 126,
+          child: Text(label, style: Theme.of(context).textTheme.bodyMedium),
+        ),
+        Expanded(
+          child: SelectableText(
+            value,
+            style: Theme.of(context).textTheme.bodyMedium
+                ?.copyWith(fontWeight: FontWeight.w600),
+          ),
+        ),
+      ],
     );
   }
 }

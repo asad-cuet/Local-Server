@@ -1,30 +1,72 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:local_server/main.dart';
+import 'package:droidfile_server/main.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  testWidgets('dashboard starts and stops the server', (
+    WidgetTester tester,
+  ) async {
+    final control = _FakeServerControl();
+    await tester.pumpWidget(DroidFileServerApp(serverControl: control));
+    await tester.pumpAndSettle();
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+    expect(find.text('Stopped'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Start Server'),
+      240,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(find.text('Start Server'));
+    await tester.pumpAndSettle();
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+    expect(find.text('Running'), findsOneWidget);
+    expect(find.text('http://192.168.1.20:8080'), findsOneWidget);
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Stop Server'),
+      240,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(find.text('Stop Server'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Stopped'), findsOneWidget);
+    await control.close();
   });
+}
+
+class _FakeServerControl implements ServerControl {
+  final StreamController<ServerStatus> _updates =
+      StreamController<ServerStatus>.broadcast();
+
+  ServerStatus _current = const ServerStatus(status: 'stopped', port: 8080);
+
+  @override
+  Stream<ServerStatus> get statusUpdates => _updates.stream;
+
+  @override
+  Future<ServerStatus> getServerStatus() async => _current;
+
+  @override
+  Future<ServerStatus> startServer() async {
+    _current = const ServerStatus(
+      status: 'running',
+      ipAddress: '192.168.1.20',
+      port: 8080,
+    );
+    _updates.add(_current);
+    return _current;
+  }
+
+  @override
+  Future<ServerStatus> stopServer() async {
+    _current = const ServerStatus(status: 'stopped', port: 8080);
+    _updates.add(_current);
+    return _current;
+  }
+
+  Future<void> close() => _updates.close();
 }
