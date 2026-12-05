@@ -1,12 +1,6 @@
 package com.example.droidfileserver
 
-import android.Manifest
-import android.app.NotificationManager
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
-
-internal const val SERVER_NOTIFICATION_CHANNEL_ID = "droidfile_server"
 
 internal object ServerPreferences {
     private const val PREFERENCES = "droidfile_server"
@@ -34,26 +28,5 @@ internal object ServerPreferences {
         if (message == null) editor.remove(BOOT_START_MESSAGE)
         else editor.putString(BOOT_START_MESSAGE, message)
         editor.apply()
-    }
-}
-
-internal object ServerNotificationAccess {
-    fun canShow(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return false
-        }
-
-        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (!manager.areNotificationsEnabled()) return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = manager.getNotificationChannel(SERVER_NOTIFICATION_CHANNEL_ID)
-            if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) {
-                return false
-            }
-        }
-        return true
     }
 }

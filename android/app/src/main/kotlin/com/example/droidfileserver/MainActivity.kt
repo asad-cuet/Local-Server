@@ -1,13 +1,12 @@
 package com.example.droidfileserver
 
-import android.Manifest
+import android.app.NotificationManager
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
+import android.util.Log
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.plugin.common.EventChannel
@@ -17,7 +16,11 @@ class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var statusObserver: ((ServerSnapshot) -> Unit)? = null
     private var storagePickerResult: MethodChannel.Result? = null
-    private var notificationPermissionResult: MethodChannel.Result? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        removeLegacyServerNotification()
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -31,13 +34,7 @@ class MainActivity : FlutterActivity() {
                 "getAutoStartSettings" -> result.success(autoStartSettings())
                 "setAutoStartEnabled" -> {
                     val enabled = call.argument<Boolean>("enabled") ?: false
-                    if (enabled && !ServerNotificationAccess.canShow(this)) {
-                        result.error(
-                            "NOTIFICATION_PERMISSION_REQUIRED",
-                            "Allow server notifications before enabling automatic startup.",
-                            null,
-                        )
-                    } else if (!ServerPreferences.setAutoStartEnabled(this, enabled)) {
+                    if (!ServerPreferences.setAutoStartEnabled(this, enabled)) {
                         result.error(
                             "AUTO_START_SAVE_FAILED",
                             "The automatic startup setting could not be saved.",
@@ -47,18 +44,8 @@ class MainActivity : FlutterActivity() {
                         result.success(autoStartSettings())
                     }
                 }
-                "requestNotificationPermission" -> requestNotificationPermission(result)
-                "openNotificationSettings" -> openNotificationSettings(result)
                 "startServer" -> {
                     try {
-                        if (!ServerNotificationAccess.canShow(this)) {
-                            result.error(
-                                "NOTIFICATION_PERMISSION_REQUIRED",
-                                "Allow notifications so the running server remains visible.",
-                                null,
-                            )
-                            return@setMethodCallHandler
-                        }
                         val address = WifiAddress.get(this)
                         if (address == null) {
                             result.error(
@@ -68,25 +55,32 @@ class MainActivity : FlutterActivity() {
                             )
                         } else {
                             ServerRuntime.update("starting", address)
-                            val intent = Intent(this, FileServerService::class.java)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                startForegroundService(intent)
-                            } else {
-                                startService(intent)
+                            val intent = Intent(this, HttpServerService::class.java)
+                            if (startService(intent) == null) {
+                                throw IllegalStateException("Android did not start the server.")
                             }
                             result.success(ServerRuntime.snapshot(this).toMap())
                         }
                     } catch (error: Exception) {
+                        val message = if (
+                            error is IllegalStateException || error is SecurityException
+                        ) {
+                            "Android blocked notification-free background startup. Keep the app open and retry."
+                        } else {
+                            error.localizedMessage ?: "Unable to start the server."
+                        }
+                        ServerRuntime.update("error", WifiAddress.get(this), message)
+                        Log.e(TAG, "Unable to start the background HTTP server", error)
                         result.error(
                             "SERVER_START_FAILED",
-                            error.localizedMessage ?: "Unable to start the server.",
+                            message,
                             null,
                         )
                     }
                 }
                 "stopServer" -> {
                     try {
-                        val stopped = stopService(Intent(this, FileServerService::class.java))
+                        val stopped = stopService(Intent(this, HttpServerService::class.java))
                         if (!stopped) ServerRuntime.update("stopped", WifiAddress.get(this))
                         result.success(ServerRuntime.snapshot(this).toMap())
                     } catch (error: Exception) {
@@ -132,28 +126,7 @@ class MainActivity : FlutterActivity() {
             null,
         )
         storagePickerResult = null
-        notificationPermissionResult?.error(
-            "NOTIFICATION_PERMISSION_REQUEST_CLOSED",
-            "The notification permission request was interrupted.",
-            null,
-        )
-        notificationPermissionResult = null
         super.onDestroy()
-    }
-
-    @Deprecated("Deprecated in Android")
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray,
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != REQUEST_NOTIFICATIONS) return
-
-        val result = notificationPermissionResult ?: return
-        notificationPermissionResult = null
-        val permissionGranted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
-        result.success(permissionGranted && ServerNotificationAccess.canShow(this))
     }
 
     @Deprecated("Deprecated in Android")
@@ -207,56 +180,18 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun requestNotificationPermission(result: MethodChannel.Result) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            result.success(ServerNotificationAccess.canShow(this))
-            return
-        }
-        if (notificationPermissionResult != null) {
-            result.error(
-                "NOTIFICATION_PERMISSION_REQUEST_ACTIVE",
-                "A notification permission request is already active.",
-                null,
-            )
-            return
-        }
-        notificationPermissionResult = result
-        requestPermissions(
-            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-            REQUEST_NOTIFICATIONS,
-        )
-    }
-
-    private fun openNotificationSettings(result: MethodChannel.Result) {
-        try {
-            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-            } else {
-                Intent(
-                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.parse("package:$packageName"),
-                )
-            }
-            startActivity(intent)
-            result.success(null)
-        } catch (error: Exception) {
-            result.error(
-                "NOTIFICATION_SETTINGS_FAILED",
-                error.localizedMessage ?: "Unable to open notification settings.",
-                null,
-            )
-        }
-    }
-
     private fun autoStartSettings(): Map<String, Any?> = mapOf(
         "enabled" to ServerPreferences.autoStartEnabled(this),
-        "notificationsEnabled" to ServerNotificationAccess.canShow(this),
         "bootMessage" to ServerPreferences.bootStartMessage(this),
     )
+
+    private fun removeLegacyServerNotification() {
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(LEGACY_SERVER_NOTIFICATION_ID)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.deleteNotificationChannel(LEGACY_SERVER_NOTIFICATION_CHANNEL)
+        }
+    }
 
     private fun org.json.JSONObject.toMap(): Map<String, Any?> {
         val result = mutableMapOf<String, Any?>()
@@ -270,9 +205,11 @@ class MainActivity : FlutterActivity() {
     }
 
     private companion object {
+        const val TAG = "DroidFileActivity"
         const val METHOD_CHANNEL = "com.example.droidfileserver/server"
         const val EVENT_CHANNEL = "com.example.droidfileserver/server_status"
         const val REQUEST_STORAGE_ROOT = 8208
-        const val REQUEST_NOTIFICATIONS = 8209
+        const val LEGACY_SERVER_NOTIFICATION_ID = 8080
+        const val LEGACY_SERVER_NOTIFICATION_CHANNEL = "droidfile_server"
     }
 }

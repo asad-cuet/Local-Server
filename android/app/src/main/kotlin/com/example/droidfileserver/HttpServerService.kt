@@ -1,14 +1,9 @@
 package com.example.droidfileserver
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -17,7 +12,7 @@ import java.io.IOException
 import java.net.BindException
 import java.net.Inet4Address
 
-class FileServerService : Service() {
+class HttpServerService : Service() {
     private val serverLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -39,20 +34,9 @@ class FileServerService : Service() {
     private var serverThread: Thread? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
-    override fun onCreate() {
-        super.onCreate()
-        createNotificationChannel()
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            mainHandler.post { stopSelfResult(startId) }
-            return START_NOT_STICKY
-        }
-
         val waitForWifi = intent?.getBooleanExtra(EXTRA_WAIT_FOR_WIFI, false) == true
         startedAfterBoot = waitForWifi
-        startAsForeground("Starting server…")
         if (serverThread?.isAlive == true || waitingForWifi) return START_NOT_STICKY
 
         val address = WifiAddress.get(this)
@@ -96,24 +80,9 @@ class FileServerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startAsForeground(message: String) {
-        val notification = buildNotification(message)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-    }
-
     private fun waitForWifi(startId: Int) {
         waitingForWifi = true
         ServerRuntime.update("waitingForWifi")
-        val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        notificationManager.notify(NOTIFICATION_ID, buildNotification("Waiting for Wi-Fi"))
 
         val connectivityManager =
             getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -183,13 +152,8 @@ class FileServerService : Service() {
                 activeServer = server
                 ServerRuntime.update("running", address)
             }
-            val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             if (!stopping) {
-                notificationManager.notify(
-                    NOTIFICATION_ID,
-                    buildNotification("http://${address.hostAddress}:$SERVER_PORT"),
-                )
-                ServerPreferences.setBootStartMessage(this@FileServerService, null)
+                ServerPreferences.setBootStartMessage(this@HttpServerService, null)
             }
             server.awaitTermination()
             if (!stopping) fail("The HTTP server stopped unexpectedly.", startId)
@@ -240,60 +204,8 @@ class FileServerService : Service() {
         mainHandler.post { stopSelfResult(startId) }
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                SERVER_NOTIFICATION_CHANNEL_ID,
-                "DroidFile Server",
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = "Shows when the local HTTP server is running"
-            }
-            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
-                .createNotificationChannel(channel)
-        }
-    }
-
-    private fun buildNotification(message: String): Notification {
-        val stopIntent = Intent(this, FileServerService::class.java).setAction(ACTION_STOP)
-        val stopPendingIntent = PendingIntent.getService(
-            this,
-            0,
-            stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-        val contentPendingIntent = launchIntent?.let {
-            PendingIntent.getActivity(
-                this,
-                1,
-                it,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-        }
-
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, SERVER_NOTIFICATION_CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        return builder
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("DroidFile Server")
-            .setContentText(message)
-            .setCategory(Notification.CATEGORY_SERVICE)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(contentPendingIntent)
-            .addAction(android.R.drawable.ic_media_pause, "Stop Server", stopPendingIntent)
-            .build()
-    }
-
     companion object {
         const val TAG = "DroidFileService"
-        const val NOTIFICATION_ID = 8080
-        internal const val ACTION_STOP = "com.example.droidfileserver.action.STOP_SERVER"
         internal const val EXTRA_WAIT_FOR_WIFI = "wait_for_wifi"
     }
 }

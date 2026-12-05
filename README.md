@@ -5,7 +5,7 @@ SAF-backed storage access, and a React browser file manager.
 
 ## HTTP server milestone
 
-The Android foreground service listens on port `8080`, bound only to the
+The Android background service listens on port `8080`, bound only to the
 phone's active private Wi-Fi IPv4 address. The Flutter dashboard shows the IP,
 URL, server status, and controls to start and stop the service.
 The server serves the bundled browser file manager at `/`, exposes `/health`,
@@ -101,13 +101,22 @@ client. The standalone Vite dev server is not connected to the phone's SAF API.
 
 ## Android permissions and current limits
 
-The server uses Internet and network-state permissions plus a
-`connectedDevice` foreground service. Android may require notification access
-for the ongoing service notification to appear in the notification shade.
-Optional **Auto-start after reboot** is disabled by default and requires
-notifications to be allowed. Android or a device manufacturer may prevent
-automatic startup; if so, open the app and start the server manually. The
-service waits for Wi-Fi after a reboot, but automatic startup is not guaranteed.
-The server requires an active Wi-Fi connection with a private IPv4 address.
-File access is granted by the Android folder picker and does not use broad
-`MANAGE_EXTERNAL_STORAGE` access.
+The server uses a regular, non-foreground Android `Service`; it does not create
+notifications or notification channels. The dashboard offers an optional,
+disabled-by-default **Auto-start after reboot** setting. When enabled, the boot
+receiver attempts to start the regular service and wait for Wi-Fi. Android or a
+device manufacturer may block that attempt.
+
+Android 8 (API 26) through Android 16 (API 36) can restrict or stop ordinary
+background services after the app leaves the foreground. This service is
+`START_NOT_STICKY`, so Android process termination does not trigger a restart.
+The dashboard checks the current in-process server status when opened or
+resumed; if the server is stopped, start it manually. No continuous background
+availability is guaranteed. WorkManager is not used because a persistent HTTP
+listener is not a bounded background job.
+
+The app does not request notification permission or fall back to a foreground
+service. On launch it removes the legacy server notification and channel from
+older app versions. The server requires an active Wi-Fi connection with a
+private IPv4 address. File access is granted by the Android folder picker and
+does not use broad `MANAGE_EXTERNAL_STORAGE` access.

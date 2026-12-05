@@ -508,21 +508,15 @@ class StorageRoot {
 }
 
 class AutoStartSettings {
-  const AutoStartSettings({
-    required this.enabled,
-    required this.notificationsEnabled,
-    this.bootMessage,
-  });
+  const AutoStartSettings({required this.enabled, this.bootMessage});
 
   factory AutoStartSettings.fromMap(Map<Object?, Object?> map) =>
       AutoStartSettings(
         enabled: map['enabled'] as bool? ?? false,
-        notificationsEnabled: map['notificationsEnabled'] as bool? ?? false,
         bootMessage: map['bootMessage'] as String?,
       );
 
   final bool enabled;
-  final bool notificationsEnabled;
   final String? bootMessage;
 }
 
@@ -535,8 +529,6 @@ abstract interface class ServerControl {
   Future<StorageRoot> chooseStorageRoot();
   Future<AutoStartSettings> getAutoStartSettings();
   Future<AutoStartSettings> setAutoStartEnabled(bool enabled);
-  Future<bool> requestNotificationPermission();
-  Future<void> openNotificationSettings();
 }
 
 class MethodChannelServerControl implements ServerControl {
@@ -589,15 +581,6 @@ class MethodChannelServerControl implements ServerControl {
     return AutoStartSettings.fromMap(result);
   }
 
-  @override
-  Future<bool> requestNotificationPermission() async =>
-      await _methodChannel.invokeMethod<bool>('requestNotificationPermission') ??
-      false;
-
-  @override
-  Future<void> openNotificationSettings() =>
-      _methodChannel.invokeMethod<void>('openNotificationSettings');
-
   Future<ServerStatus> _invoke(String method) async {
     final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
       method,
@@ -647,7 +630,8 @@ class ServerDashboard extends StatefulWidget {
   State<ServerDashboard> createState() => _ServerDashboardState();
 }
 
-class _ServerDashboardState extends State<ServerDashboard> {
+class _ServerDashboardState extends State<ServerDashboard>
+    with WidgetsBindingObserver {
   late ServerStatus _status = const ServerStatus(status: 'stopped', port: 8080);
   StorageRoot _storageRoot = const StorageRoot(
     selected: false,
@@ -656,16 +640,18 @@ class _ServerDashboardState extends State<ServerDashboard> {
   );
   AutoStartSettings _autoStartSettings = const AutoStartSettings(
     enabled: false,
-    notificationsEnabled: false,
   );
   StreamSubscription<ServerStatus>? _statusSubscription;
   bool _isBusy = false;
   bool _isStorageBusy = false;
+  bool _isStorageStatusLoading = true;
+  bool _storageStatusUnavailable = false;
   bool _isAutoStartBusy = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _statusSubscription = widget.serverControl.statusUpdates.listen(
       _setStatus,
       onError: _showChannelError,
@@ -677,8 +663,14 @@ class _ServerDashboardState extends State<ServerDashboard> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _statusSubscription?.cancel();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refreshStatus();
   }
 
   Future<void> _refreshStatus() async {
@@ -695,9 +687,13 @@ class _ServerDashboardState extends State<ServerDashboard> {
     try {
       _setStorageRoot(await widget.serverControl.getStorageRoot());
     } on PlatformException catch (error) {
+      if (mounted) setState(() => _storageStatusUnavailable = true);
       _showMessage(error.message ?? 'Unable to read storage access status.');
     } on Exception catch (error) {
+      if (mounted) setState(() => _storageStatusUnavailable = true);
       _showMessage('Unable to read storage access status: $error');
+    } finally {
+      if (mounted) setState(() => _isStorageStatusLoading = false);
     }
   }
 
@@ -706,7 +702,9 @@ class _ServerDashboardState extends State<ServerDashboard> {
       final settings = await widget.serverControl.getAutoStartSettings();
       if (mounted) setState(() => _autoStartSettings = settings);
     } on PlatformException catch (error) {
-      _showMessage(error.message ?? 'Unable to read automatic startup settings.');
+      _showMessage(
+        error.message ?? 'Unable to read automatic startup settings.',
+      );
     } on Exception catch (error) {
       _showMessage('Unable to read automatic startup settings: $error');
     }
@@ -715,23 +713,7 @@ class _ServerDashboardState extends State<ServerDashboard> {
   Future<void> _setAutoStartEnabled(bool enabled) async {
     setState(() => _isAutoStartBusy = true);
     try {
-      AutoStartSettings settings;
-      try {
-        settings = await widget.serverControl.setAutoStartEnabled(enabled);
-      } on PlatformException catch (error) {
-        if (!enabled || error.code != 'NOTIFICATION_PERMISSION_REQUIRED') {
-          rethrow;
-        }
-        final granted = await widget.serverControl.requestNotificationPermission();
-        if (!granted) {
-          await _refreshAutoStartSettings();
-          _showMessage(
-            'Allow server notifications in Android settings to enable auto-start.',
-          );
-          return;
-        }
-        settings = await widget.serverControl.setAutoStartEnabled(true);
-      }
+      final settings = await widget.serverControl.setAutoStartEnabled(enabled);
       if (mounted) setState(() => _autoStartSettings = settings);
     } on PlatformException catch (error) {
       _showMessage(error.message ?? 'Unable to update automatic startup.');
@@ -739,16 +721,6 @@ class _ServerDashboardState extends State<ServerDashboard> {
       _showMessage('Unable to update automatic startup: $error');
     } finally {
       if (mounted) setState(() => _isAutoStartBusy = false);
-    }
-  }
-
-  Future<void> _openNotificationSettings() async {
-    try {
-      await widget.serverControl.openNotificationSettings();
-    } on PlatformException catch (error) {
-      _showMessage(error.message ?? 'Unable to open notification settings.');
-    } on Exception catch (error) {
-      _showMessage('Unable to open notification settings: $error');
     }
   }
 
@@ -773,29 +745,7 @@ class _ServerDashboardState extends State<ServerDashboard> {
     try {
       _setStatus(await action());
     } on PlatformException catch (error) {
-      if (error.code == 'NOTIFICATION_PERMISSION_REQUIRED') {
-        try {
-          final granted = await widget.serverControl
-              .requestNotificationPermission();
-          if (granted) {
-            _setStatus(await action());
-          } else {
-            await _refreshAutoStartSettings();
-            _showMessage(
-              'Allow server notifications in Android settings before starting.',
-            );
-          }
-        } on PlatformException catch (permissionError) {
-          _showMessage(
-            permissionError.message ??
-                'The server notification permission request failed.',
-          );
-        } on Exception catch (permissionError) {
-          _showMessage('The server notification permission request failed: $permissionError');
-        }
-      } else {
-        _showMessage(error.message ?? 'The server request failed.');
-      }
+      _showMessage(error.message ?? 'The server request failed.');
       await _refreshStatus();
     } on Exception catch (error) {
       _showMessage('The server request failed: $error');
@@ -809,7 +759,12 @@ class _ServerDashboardState extends State<ServerDashboard> {
   }
 
   void _setStorageRoot(StorageRoot storageRoot) {
-    if (mounted) setState(() => _storageRoot = storageRoot);
+    if (mounted) {
+      setState(() {
+        _storageRoot = storageRoot;
+        _storageStatusUnavailable = false;
+      });
+    }
   }
 
   void _showChannelError(Object error) {
@@ -900,7 +855,11 @@ class _ServerDashboardState extends State<ServerDashboard> {
 
   Widget _buildStorageCard(BuildContext context) {
     final theme = Theme.of(context);
-    final status = !_storageRoot.selected
+    final status = _isStorageStatusLoading
+        ? 'Checking...'
+        : _storageStatusUnavailable
+        ? 'Unable to check access'
+        : !_storageRoot.selected
         ? 'No folder selected'
         : !_storageRoot.accessible
         ? 'Permission unavailable'
@@ -920,7 +879,11 @@ class _ServerDashboardState extends State<ServerDashboard> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    _storageRoot.accessible
+                    _isStorageStatusLoading
+                        ? 'Checking storage access'
+                        : _storageStatusUnavailable
+                        ? 'Status unavailable'
+                        : _storageRoot.accessible
                         ? _storageRoot.name ?? 'Selected folder'
                         : 'Choose a folder',
                     style: theme.textTheme.titleSmall,
@@ -938,15 +901,23 @@ class _ServerDashboardState extends State<ServerDashboard> {
               ),
             ),
             OutlinedButton.icon(
-              onPressed: _isStorageBusy ? null : _chooseStorageRoot,
-              icon: _isStorageBusy
+              onPressed: _isStorageBusy || _isStorageStatusLoading
+                  ? null
+                  : _chooseStorageRoot,
+              icon: _isStorageBusy || _isStorageStatusLoading
                   ? const SizedBox(
                       width: 18,
                       height: 18,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.folder_open),
-              label: Text(_storageRoot.accessible ? 'Change' : 'Choose'),
+              label: Text(
+                _isStorageStatusLoading
+                    ? 'Checking'
+                    : _storageRoot.accessible
+                    ? 'Change'
+                    : 'Choose',
+              ),
             ),
           ],
         ),
@@ -1034,10 +1005,7 @@ class _ServerDashboardState extends State<ServerDashboard> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _InfoRow(
-              label: 'Wi-Fi',
-              value: address ?? 'Connect to Wi-Fi',
-            ),
+            _InfoRow(label: 'Wi-Fi', value: address ?? 'Connect to Wi-Fi'),
             const SizedBox(height: 8),
             _InfoRow(label: 'Port', value: '${_status.port}'),
             const SizedBox(height: 8),
@@ -1060,16 +1028,16 @@ class _ServerDashboardState extends State<ServerDashboard> {
             const Divider(height: 20),
             Row(
               children: [
-                  Icon(
-                    Icons.lock_outline,
-                    size: 18,
-                    color: theme.colorScheme.primary,
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    'Authentication required',
-                    style: theme.textTheme.bodyMedium,
-                  ),
+                Icon(
+                  Icons.lock_outline,
+                  size: 18,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  'Authentication required',
+                  style: theme.textTheme.bodyMedium,
+                ),
               ],
             ),
           ],
@@ -1091,7 +1059,7 @@ class _ServerDashboardState extends State<ServerDashboard> {
             ),
             title: const Text('Auto-start after reboot'),
             subtitle: const Text(
-              'Android may restrict background startup; notifications must be allowed.',
+              'Best effort only. Android may block startup or stop the server in the background.',
             ),
             value: _autoStartSettings.enabled,
             onChanged: _isAutoStartBusy ? null : _setAutoStartEnabled,
@@ -1100,22 +1068,13 @@ class _ServerDashboardState extends State<ServerDashboard> {
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
               child: Text(
-                  message,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.error,
-                  ),
+                message,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.error,
+                ),
               ),
             ),
           ],
-          if (!_autoStartSettings.notificationsEnabled)
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                  onPressed: _openNotificationSettings,
-                  icon: const Icon(Icons.notifications_outlined),
-                  label: const Text('Notification settings'),
-              ),
-            ),
         ],
       ),
     );
@@ -1133,8 +1092,8 @@ class _InfoRow extends StatelessWidget {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-      SizedBox(
-        width: 74,
+        SizedBox(
+          width: 74,
           child: Text(label, style: Theme.of(context).textTheme.bodyMedium),
         ),
         Expanded(

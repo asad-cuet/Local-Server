@@ -71,6 +71,69 @@ void main() {
     await control.close();
   });
 
+  testWidgets('storage status shows loading until native access is known', (
+    WidgetTester tester,
+  ) async {
+    final control = _FakeServerControl()
+      ..storageRootCompleter = Completer<StorageRoot>();
+    await tester.pumpWidget(DroidFileServerApp(serverControl: control));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('calculator-expression')),
+      '723427',
+    );
+    final equalsButton = find.byKey(const ValueKey('calculator-key-='));
+    await tester.ensureVisible(equalsButton);
+    await tester.tap(equalsButton);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+
+    expect(find.text('Checking...'), findsOneWidget);
+    expect(find.text('No folder selected'), findsNothing);
+
+    control.storageRootCompleter!.complete(
+      const StorageRoot(
+        selected: true,
+        accessible: true,
+        writable: true,
+        name: 'DCIM',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('DCIM'), findsOneWidget);
+    expect(find.text('Read and write'), findsOneWidget);
+
+    await control.close();
+  });
+
+  testWidgets('dashboard refreshes server status when the app resumes', (
+    WidgetTester tester,
+  ) async {
+    final control = _FakeServerControl();
+    await tester.pumpWidget(DroidFileServerApp(serverControl: control));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('calculator-expression')),
+      '723427',
+    );
+    await _pressEquals(tester);
+    await tester.pumpAndSettle();
+    expect(find.text('Stopped'), findsOneWidget);
+
+    control._current = const ServerStatus(
+      status: 'running',
+      ipAddress: '192.168.1.20',
+      port: 8080,
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Running'), findsOneWidget);
+    await control.close();
+  });
+
   testWidgets('automatic startup is disabled by default and can be enabled', (
     WidgetTester tester,
   ) async {
@@ -84,6 +147,11 @@ void main() {
     await _pressEquals(tester);
     await tester.pumpAndSettle();
 
+    expect(find.text('Notification settings'), findsNothing);
+    expect(
+      find.textContaining('Android may block startup or stop the server'),
+      findsOneWidget,
+    );
     final autoStartSwitch = find.byKey(const ValueKey('auto-start-switch'));
     await tester.scrollUntilVisible(
       autoStartSwitch,
@@ -157,6 +225,7 @@ class _FakeServerControl implements ServerControl {
 
   ServerStatus _current = const ServerStatus(status: 'stopped', port: 8080);
   bool _autoStartEnabled = false;
+  Completer<StorageRoot>? storageRootCompleter;
 
   @override
   Stream<ServerStatus> get statusUpdates => _updates.stream;
@@ -183,8 +252,11 @@ class _FakeServerControl implements ServerControl {
   }
 
   @override
-  Future<StorageRoot> getStorageRoot() async =>
-      const StorageRoot(selected: false, accessible: false, writable: false);
+  Future<StorageRoot> getStorageRoot() =>
+      storageRootCompleter?.future ??
+      Future.value(
+        const StorageRoot(selected: false, accessible: false, writable: false),
+      );
 
   @override
   Future<StorageRoot> chooseStorageRoot() async => const StorageRoot(
@@ -196,19 +268,13 @@ class _FakeServerControl implements ServerControl {
 
   @override
   Future<AutoStartSettings> getAutoStartSettings() async =>
-      AutoStartSettings(enabled: _autoStartEnabled, notificationsEnabled: true);
+      AutoStartSettings(enabled: _autoStartEnabled);
 
   @override
   Future<AutoStartSettings> setAutoStartEnabled(bool enabled) async {
     _autoStartEnabled = enabled;
     return getAutoStartSettings();
   }
-
-  @override
-  Future<bool> requestNotificationPermission() async => true;
-
-  @override
-  Future<void> openNotificationSettings() async {}
 
   Future<void> close() => _updates.close();
 }
