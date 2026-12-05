@@ -1,5 +1,5 @@
 name: droidfile_server
-description: "Android local file server with a browser-based file manager."
+description: "Scientific calculator with an authenticated local file server."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev

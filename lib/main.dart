@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import 'calculator_expression.dart';
+
 void main() {
   runApp(const DroidFileServerApp());
 }
@@ -15,18 +17,465 @@ class DroidFileServerApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final control = serverControl ?? const MethodChannelServerControl();
     return MaterialApp(
-      title: 'DroidFile Server',
+      title: 'Scientific Calculator',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF176B5B)),
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF4657A5)),
         useMaterial3: true,
       ),
-      home: ServerDashboard(
-        serverControl: serverControl ?? const MethodChannelServerControl(),
+      home: ScientificCalculatorScreen(serverControl: control),
+    );
+  }
+}
+
+class ScientificCalculatorScreen extends StatefulWidget {
+  const ScientificCalculatorScreen({super.key, required this.serverControl});
+
+  final ServerControl serverControl;
+
+  @override
+  State<ScientificCalculatorScreen> createState() =>
+      _ScientificCalculatorScreenState();
+}
+
+class _ScientificCalculatorScreenState
+    extends State<ScientificCalculatorScreen> {
+  static const _keys = [
+    _CalculatorKey('sin', 'sin(', _CalculatorKeyAction.input),
+    _CalculatorKey('cos', 'cos(', _CalculatorKeyAction.input),
+    _CalculatorKey('tan', 'tan(', _CalculatorKeyAction.input),
+    _CalculatorKey('ln', 'ln(', _CalculatorKeyAction.input),
+    _CalculatorKey('log', 'log(', _CalculatorKeyAction.input),
+    _CalculatorKey('asin', 'asin(', _CalculatorKeyAction.input),
+    _CalculatorKey('acos', 'acos(', _CalculatorKeyAction.input),
+    _CalculatorKey('atan', 'atan(', _CalculatorKeyAction.input),
+    _CalculatorKey('√', 'sqrt(', _CalculatorKeyAction.input),
+    _CalculatorKey('x²', '', _CalculatorKeyAction.square),
+    _CalculatorKey('π', 'π', _CalculatorKeyAction.input),
+    _CalculatorKey('e', 'e', _CalculatorKeyAction.input),
+    _CalculatorKey('!', '!', _CalculatorKeyAction.input),
+    _CalculatorKey('%', '%', _CalculatorKeyAction.input),
+    _CalculatorKey('÷', '÷', _CalculatorKeyAction.input),
+    _CalculatorKey('(', '(', _CalculatorKeyAction.input),
+    _CalculatorKey(')', ')', _CalculatorKeyAction.input),
+    _CalculatorKey('^', '^', _CalculatorKeyAction.input),
+    _CalculatorKey('1/x', '', _CalculatorKeyAction.reciprocal),
+    _CalculatorKey('×', '×', _CalculatorKeyAction.input),
+    _CalculatorKey('7', '7', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('8', '8', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('9', '9', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('DEL', '', _CalculatorKeyAction.delete),
+    _CalculatorKey('AC', '', _CalculatorKeyAction.clear),
+    _CalculatorKey('4', '4', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('5', '5', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('6', '6', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('−', '−', _CalculatorKeyAction.input),
+    _CalculatorKey('+', '+', _CalculatorKeyAction.input),
+    _CalculatorKey('1', '1', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('2', '2', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('3', '3', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('.', '.', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('=', '', _CalculatorKeyAction.evaluate),
+    _CalculatorKey('0', '0', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('EXP', 'e', _CalculatorKeyAction.input),
+    _CalculatorKey('±', '', _CalculatorKeyAction.sign),
+    _CalculatorKey('Ans', '', _CalculatorKeyAction.answer),
+    _CalculatorKey('⌫', '', _CalculatorKeyAction.delete),
+  ];
+
+  final _expressionController = TextEditingController();
+  final List<_CalculationHistoryEntry> _history = [];
+  AngleMode _angleMode = AngleMode.degrees;
+  String _result = '';
+  String? _lastAnswer;
+  bool _justEvaluated = false;
+
+  @override
+  void dispose() {
+    _expressionController.dispose();
+    super.dispose();
+  }
+
+  void _handleKey(_CalculatorKey key) {
+    switch (key.action) {
+      case _CalculatorKeyAction.input:
+        _appendInput(key.value);
+        break;
+      case _CalculatorKeyAction.clear:
+        _clear();
+        break;
+      case _CalculatorKeyAction.delete:
+        _deleteLast();
+        break;
+      case _CalculatorKeyAction.evaluate:
+        _evaluate();
+        break;
+      case _CalculatorKeyAction.square:
+        _squareExpression();
+        break;
+      case _CalculatorKeyAction.reciprocal:
+        _wrapExpression('1/(', ')');
+        break;
+      case _CalculatorKeyAction.sign:
+        _toggleSign();
+        break;
+      case _CalculatorKeyAction.answer:
+        if (_lastAnswer != null) _appendInput(_lastAnswer!);
+        break;
+    }
+  }
+
+  void _appendInput(String value) {
+    final continuesResult = const {
+      '+',
+      '−',
+      '×',
+      '÷',
+      '^',
+      '%',
+      '!',
+      ')',
+    }.contains(value);
+    setState(() {
+      if (_justEvaluated) {
+        _expressionController.text = continuesResult ? (_lastAnswer ?? '') : '';
+        _justEvaluated = false;
+      }
+      _expressionController.text += value;
+      _moveCursorToEnd();
+      _result = '';
+    });
+  }
+
+  void _clear() {
+    setState(() {
+      _expressionController.clear();
+      _result = '';
+      _justEvaluated = false;
+    });
+  }
+
+  void _deleteLast() {
+    final expression = _expressionController.text;
+    if (expression.isEmpty) return;
+    setState(() {
+      _expressionController.text = expression.substring(
+        0,
+        expression.length - 1,
+      );
+      _moveCursorToEnd();
+      _result = '';
+      _justEvaluated = false;
+    });
+  }
+
+  void _wrapExpression(String prefix, String suffix) {
+    final expression = _expressionController.text;
+    setState(() {
+      _expressionController.text = expression.isEmpty
+          ? prefix
+          : '$prefix$expression$suffix';
+      _moveCursorToEnd();
+      _result = '';
+      _justEvaluated = false;
+    });
+  }
+
+  void _squareExpression() {
+    if (_expressionController.text.isEmpty) {
+      _appendInput('0^2');
+      return;
+    }
+    _wrapExpression('(', ')^2');
+  }
+
+  void _toggleSign() {
+    final expression = _expressionController.text;
+    if (expression.isEmpty) {
+      _appendInput('−');
+      return;
+    }
+    setState(() {
+      _expressionController.text = expression.startsWith('−')
+          ? expression.substring(1)
+          : '−($expression)';
+      _moveCursorToEnd();
+      _result = '';
+      _justEvaluated = false;
+    });
+  }
+
+  void _moveCursorToEnd() {
+    _expressionController.selection = TextSelection.collapsed(
+      offset: _expressionController.text.length,
+    );
+  }
+
+  void _onExpressionChanged(String value) {
+    setState(() {
+      _result = '';
+      _justEvaluated = false;
+    });
+  }
+
+  void _evaluate() {
+    final expression = _expressionController.text;
+    if (CalculatorExpression.isFileServerShortcut(expression)) {
+      _clear();
+      FocusScope.of(context).unfocus();
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ServerDashboard(serverControl: widget.serverControl),
+        ),
+      );
+      return;
+    }
+
+    try {
+      final result = CalculatorExpression.evaluate(
+        expression,
+        angleMode: _angleMode,
+      );
+      final formattedResult = _formatResult(result);
+      setState(() {
+        _result = formattedResult;
+        _lastAnswer = formattedResult;
+        _justEvaluated = true;
+        _history.insert(
+          0,
+          _CalculationHistoryEntry(expression, formattedResult),
+        );
+        if (_history.length > 8) _history.removeLast();
+      });
+    } on FormatException {
+      setState(() {
+        _result = 'Error';
+        _justEvaluated = true;
+      });
+    }
+  }
+
+  String _formatResult(double value) {
+    if (value == 0) return '0';
+    if (value.abs() <= 1e15 && value == value.roundToDouble()) {
+      return value.toInt().toString();
+    }
+    final formatted = value.toStringAsPrecision(12);
+    if (formatted.contains('e')) return formatted.replaceAll('e+', 'e');
+    return formatted.replaceFirst(RegExp(r'\.?0+$'), '');
+  }
+
+  void _restoreHistory(_CalculationHistoryEntry entry) {
+    setState(() {
+      _expressionController.text = entry.expression;
+      _moveCursorToEnd();
+      _result = entry.result;
+      _justEvaluated = true;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Scientific Calculator'),
+        centerTitle: false,
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: SegmentedButton<AngleMode>(
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(value: AngleMode.degrees, label: Text('DEG')),
+                ButtonSegment(value: AngleMode.radians, label: Text('RAD')),
+              ],
+              selected: {_angleMode},
+              onSelectionChanged: (selection) =>
+                  setState(() => _angleMode = selection.first),
+            ),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 700),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.calculate_outlined,
+                                color: theme.colorScheme.primary,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                'SCIENTIFIC',
+                                style: theme.textTheme.labelLarge?.copyWith(
+                                  letterSpacing: 1.2,
+                                  color: theme.colorScheme.primary,
+                                ),
+                              ),
+                              const Spacer(),
+                              Text(
+                                _angleMode == AngleMode.degrees ? 'DEG' : 'RAD',
+                                style: theme.textTheme.labelMedium,
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          TextField(
+                            key: const ValueKey('calculator-expression'),
+                            controller: _expressionController,
+                            onChanged: _onExpressionChanged,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                              signed: true,
+                            ),
+                            textAlign: TextAlign.right,
+                            maxLines: 2,
+                            style: theme.textTheme.headlineSmall,
+                            decoration: const InputDecoration(
+                              border: InputBorder.none,
+                              hintText: 'Enter an expression',
+                              isDense: true,
+                            ),
+                          ),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: Text(
+                              _result.isEmpty ? ' ' : _result,
+                              key: const ValueKey('calculator-result'),
+                              textAlign: TextAlign.right,
+                              style: theme.textTheme.displaySmall?.copyWith(
+                                color: theme.colorScheme.primary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          if (_history.isNotEmpty) ...[
+                            const Divider(),
+                            Text('History', style: theme.textTheme.labelLarge),
+                            const SizedBox(height: 4),
+                            for (final entry in _history.take(3))
+                              TextButton(
+                                onPressed: () => _restoreHistory(entry),
+                                style: TextButton.styleFrom(
+                                  alignment: Alignment.centerRight,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 3,
+                                  ),
+                                ),
+                                child: Text(
+                                  '${entry.expression} = ${entry.result}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  GridView.builder(
+                    key: const ValueKey('calculator-keypad'),
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    itemCount: _keys.length,
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 5,
+                          childAspectRatio: 1.35,
+                          crossAxisSpacing: 8,
+                          mainAxisSpacing: 8,
+                        ),
+                    itemBuilder: (context, index) => _buildKey(_keys[index]),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
+
+  Widget _buildKey(_CalculatorKey key) {
+    final theme = Theme.of(context);
+    final child = Text(
+      key.label,
+      style: TextStyle(
+        fontSize: key.label.length > 3 ? 14 : 18,
+        fontWeight: key.numeric ? FontWeight.w600 : FontWeight.w500,
+      ),
+    );
+    final button = key.action == _CalculatorKeyAction.evaluate
+        ? FilledButton(onPressed: () => _handleKey(key), child: child)
+        : key.action == _CalculatorKeyAction.clear
+        ? FilledButton.tonal(onPressed: () => _handleKey(key), child: child)
+        : OutlinedButton(
+            onPressed: () => _handleKey(key),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: key.numeric
+                  ? theme.colorScheme.onSurface
+                  : theme.colorScheme.primary,
+              side: BorderSide(color: theme.colorScheme.outlineVariant),
+              padding: EdgeInsets.zero,
+            ),
+            child: child,
+          );
+    return KeyedSubtree(
+      key: ValueKey('calculator-key-${key.label}'),
+      child: button,
+    );
+  }
+}
+
+enum _CalculatorKeyAction {
+  input,
+  clear,
+  delete,
+  evaluate,
+  square,
+  reciprocal,
+  sign,
+  answer,
+}
+
+class _CalculatorKey {
+  const _CalculatorKey(
+    this.label,
+    this.value,
+    this.action, {
+    this.numeric = false,
+  });
+
+  final String label;
+  final String value;
+  final _CalculatorKeyAction action;
+  final bool numeric;
+}
+
+class _CalculationHistoryEntry {
+  const _CalculationHistoryEntry(this.expression, this.result);
+
+  final String expression;
+  final String result;
 }
 
 class ServerStatus {
@@ -117,7 +566,8 @@ class MethodChannelServerControl implements ServerControl {
   Future<StorageRoot> getStorageRoot() => _invokeStorage('getStorageRoot');
 
   @override
-  Future<StorageRoot> chooseStorageRoot() => _invokeStorage('chooseStorageRoot');
+  Future<StorageRoot> chooseStorageRoot() =>
+      _invokeStorage('chooseStorageRoot');
 
   Future<ServerStatus> _invoke(String method) async {
     final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
@@ -259,6 +709,11 @@ class _ServerDashboardState extends State<ServerDashboard> {
 
     return Scaffold(
       appBar: AppBar(
+        leading: IconButton(
+          tooltip: 'Back to calculator',
+          onPressed: () => Navigator.of(context).maybePop(),
+          icon: const Icon(Icons.arrow_back),
+        ),
         title: const Text('DroidFile Server'),
         actions: [
           IconButton(
@@ -359,7 +814,9 @@ class _ServerDashboardState extends State<ServerDashboard> {
                     )
                   : const Icon(Icons.folder_open),
               label: Text(
-                _storageRoot.accessible ? 'Change shared folder' : 'Choose shared folder',
+                _storageRoot.accessible
+                    ? 'Change shared folder'
+                    : 'Choose shared folder',
               ),
             ),
           ],
