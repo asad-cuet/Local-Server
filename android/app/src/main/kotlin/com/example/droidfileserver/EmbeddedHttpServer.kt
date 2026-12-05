@@ -1,10 +1,12 @@
 package com.example.droidfileserver
 
+import android.content.Context
 import android.util.Base64
 import android.util.Log
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.net.BindException
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -19,6 +21,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 internal class EmbeddedHttpServer(
+    private val context: Context,
     private val address: Inet4Address,
     private val port: Int,
 ) {
@@ -119,12 +122,18 @@ internal class EmbeddedHttpServer(
                     .toMap()
 
                 if (!isAuthorized(headers["authorization"])) {
+                    val isApiRequest = requestParts[1].startsWith("/api/v1")
+                    val body = if (isApiRequest) {
+                        """{"success":false,"message":"Authentication required.","data":null}"""
+                    } else {
+                        "Authentication required"
+                    }
                     writeResponse(
                         client,
                         401,
                         "Unauthorized",
-                        "text/plain; charset=utf-8",
-                        "Authentication required".toByteArray(StandardCharsets.UTF_8),
+                        if (isApiRequest) "application/json; charset=utf-8" else "text/plain; charset=utf-8",
+                        body.toByteArray(StandardCharsets.UTF_8),
                         mapOf(
                             "WWW-Authenticate" to "Basic realm=\"DroidFile Server\", charset=\"UTF-8\"",
                         ),
@@ -133,8 +142,26 @@ internal class EmbeddedHttpServer(
                 }
 
                 val method = requestParts[0]
-                val path = requestParts[1].substringBefore('?')
+                val target = requestParts[1]
+                val path = target.substringBefore('?')
                 when {
+                    path == "/health" && method == "GET" -> writeResponse(
+                        client,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        """{"status":"ok","service":"DroidFile Server"}"""
+                            .toByteArray(StandardCharsets.UTF_8),
+                    )
+                    path == "/api/v1" || path.startsWith("/api/v1/") -> FileApi(context).handle(
+                        method = method,
+                        target = target,
+                        headers = headers,
+                        input = client.getInputStream(),
+                        socket = client,
+                        sendResponse = ::writeResponse,
+                        sendStreamResponse = ::writeStreamResponse,
+                    )
                     method != "GET" -> writeResponse(
                         client,
                         405,
@@ -143,28 +170,7 @@ internal class EmbeddedHttpServer(
                         "Only GET is supported".toByteArray(StandardCharsets.UTF_8),
                         mapOf("Allow" to "GET"),
                     )
-                    path == "/" -> writeResponse(
-                        client,
-                        200,
-                        "OK",
-                        "text/html; charset=utf-8",
-                        HOME_PAGE.toByteArray(StandardCharsets.UTF_8),
-                    )
-                    path == "/health" -> writeResponse(
-                        client,
-                        200,
-                        "OK",
-                        "application/json; charset=utf-8",
-                        """{"status":"ok","service":"DroidFile Server"}"""
-                            .toByteArray(StandardCharsets.UTF_8),
-                    )
-                    else -> writeResponse(
-                        client,
-                        404,
-                        "Not Found",
-                        "text/plain; charset=utf-8",
-                        "Not found".toByteArray(StandardCharsets.UTF_8),
-                    )
+                    else -> serveWebAsset(client, path)
                 }
             } catch (error: IOException) {
                 Log.w(TAG, "HTTP client connection ended with an I/O error", error)
@@ -237,6 +243,115 @@ internal class EmbeddedHttpServer(
         output.flush()
     }
 
+    private fun writeStreamResponse(
+        socket: Socket,
+        status: Int,
+        reason: String,
+        contentType: String,
+        contentLength: Long?,
+        extraHeaders: Map<String, String> = emptyMap(),
+        body: (OutputStream) -> Unit,
+    ) {
+        val output = BufferedOutputStream(socket.getOutputStream())
+        val headers = buildString {
+            append("HTTP/1.1 $status $reason\r\n")
+            append("Content-Type: $contentType\r\n")
+            if (contentLength == null) {
+                append("Transfer-Encoding: chunked\r\n")
+            } else {
+                append("Content-Length: $contentLength\r\n")
+            }
+            append("Connection: close\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            extraHeaders.forEach { (name, value) -> append("$name: $value\r\n") }
+            append("\r\n")
+        }
+        output.write(headers.toByteArray(StandardCharsets.ISO_8859_1))
+        val responseBody = if (contentLength == null) ChunkedOutputStream(output) else output
+        try {
+            body(responseBody)
+            if (responseBody is ChunkedOutputStream) responseBody.finish()
+            output.flush()
+        } catch (error: IOException) {
+            Log.w(TAG, "Streaming HTTP response ended with an I/O error", error)
+        }
+    }
+
+    private fun serveWebAsset(socket: Socket, path: String) {
+        if (path.contains('\\') || path.split('/').any { it == ".." }) {
+            writeResponse(
+                socket,
+                400,
+                "Bad Request",
+                "text/plain; charset=utf-8",
+                "Invalid asset path".toByteArray(StandardCharsets.UTF_8),
+            )
+            return
+        }
+
+        val assetPath = if (path == "/" || !path.startsWith("/assets/")) {
+            "web/index.html"
+        } else {
+            "web$path"
+        }
+        val content = try {
+            context.assets.open(assetPath).use { it.readBytes() }
+        } catch (_: IOException) {
+            if (assetPath != "web/index.html") {
+                writeResponse(
+                    socket,
+                    404,
+                    "Not Found",
+                    "text/plain; charset=utf-8",
+                    "Asset not found".toByteArray(StandardCharsets.UTF_8),
+                )
+                return
+            }
+            HOME_PAGE.toByteArray(StandardCharsets.UTF_8)
+        }
+        val contentType = when (assetPath.substringAfterLast('.', "").lowercase()) {
+            "html" -> "text/html; charset=utf-8"
+            "js" -> "text/javascript; charset=utf-8"
+            "css" -> "text/css; charset=utf-8"
+            "svg" -> "image/svg+xml"
+            "png" -> "image/png"
+            "ico" -> "image/x-icon"
+            "json" -> "application/json; charset=utf-8"
+            else -> "application/octet-stream"
+        }
+        writeResponse(socket, 200, "OK", contentType, content)
+    }
+
+    private class ChunkedOutputStream(private val output: OutputStream) : OutputStream() {
+        private var finished = false
+
+        override fun write(value: Int) {
+            write(byteArrayOf(value.toByte()), 0, 1)
+        }
+
+        override fun write(buffer: ByteArray, offset: Int, length: Int) {
+            if (length == 0) return
+            output.write(length.toString(16).toByteArray(StandardCharsets.US_ASCII))
+            output.write(CRLF)
+            output.write(buffer, offset, length)
+            output.write(CRLF)
+        }
+
+        override fun flush() = output.flush()
+
+        fun finish() {
+            if (finished) return
+            output.write(END_CHUNK)
+            finished = true
+        }
+
+        private companion object {
+            val CRLF = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte())
+            val END_CHUNK = "0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII)
+        }
+    }
+
     private companion object {
         const val TAG = "DroidFileHttp"
         const val MAX_HEADER_BYTES = 16 * 1024
@@ -266,7 +381,7 @@ internal class EmbeddedHttpServer(
                 <main>
                   <div class="mark" aria-hidden="true">▰</div>
                   <h1>DroidFile Server is Running</h1>
-                  <p>The local server is reachable. File management is not available in this milestone.</p>
+                  <p>The local server is reachable. Choose a shared folder in the Android app to browse files.</p>
                   <div class="badge"><span class="dot"></span>Connected</div>
                 </main>
               </body>

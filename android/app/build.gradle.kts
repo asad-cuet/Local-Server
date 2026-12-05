@@ -4,6 +4,31 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val webProjectDir = rootProject.projectDir.parentFile.resolve("web")
+val webDistDir = webProjectDir.resolve("dist")
+val generatedAssetsDir = layout.buildDirectory.dir("generated/assets")
+
+val buildWebAssets by tasks.registering(Exec::class) {
+    workingDir(webProjectDir)
+    commandLine("cmd.exe", "/c", "npm run build")
+    inputs.files(
+        fileTree(webProjectDir.resolve("src")),
+        fileTree(webProjectDir.resolve("public")),
+        webProjectDir.resolve("index.html"),
+        webProjectDir.resolve("package.json"),
+        webProjectDir.resolve("package-lock.json"),
+        webProjectDir.resolve("tsconfig.json"),
+        webProjectDir.resolve("vite.config.ts"),
+    )
+    outputs.dir(webDistDir)
+}
+
+val packageWebAssets by tasks.registering(Sync::class) {
+    dependsOn(buildWebAssets)
+    from(webDistDir)
+    into(generatedAssetsDir.map { it.dir("web") })
+}
+
 android {
     namespace = "com.example.droidfileserver"
     compileSdk = flutter.compileSdkVersion
@@ -29,13 +54,20 @@ android {
         versionName = flutter.versionName
     }
 
+    sourceSets.getByName("main").assets.srcDir(generatedAssetsDir.get().asFile)
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
         }
+
     }
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(packageWebAssets)
 }
 
 kotlin {

@@ -83,7 +83,7 @@ class FileServerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun runServer(address: Inet4Address, startId: Int) {
-        val server = EmbeddedHttpServer(address, SERVER_PORT)
+        val server = EmbeddedHttpServer(this, address, SERVER_PORT)
         try {
             synchronized(serverLock) {
                 if (stopping) return

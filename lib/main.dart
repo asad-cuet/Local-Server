@@ -57,11 +57,36 @@ class ServerStatus {
   bool get isStarting => status == 'starting';
 }
 
+class StorageRoot {
+  const StorageRoot({
+    required this.selected,
+    required this.accessible,
+    required this.writable,
+    this.name,
+  });
+
+  factory StorageRoot.fromMap(Map<Object?, Object?> map) {
+    return StorageRoot(
+      selected: map['selected'] as bool? ?? false,
+      accessible: map['accessible'] as bool? ?? false,
+      writable: map['writable'] as bool? ?? false,
+      name: map['name'] as String?,
+    );
+  }
+
+  final bool selected;
+  final bool accessible;
+  final bool writable;
+  final String? name;
+}
+
 abstract interface class ServerControl {
   Stream<ServerStatus> get statusUpdates;
   Future<ServerStatus> getServerStatus();
   Future<ServerStatus> startServer();
   Future<ServerStatus> stopServer();
+  Future<StorageRoot> getStorageRoot();
+  Future<StorageRoot> chooseStorageRoot();
 }
 
 class MethodChannelServerControl implements ServerControl {
@@ -88,6 +113,12 @@ class MethodChannelServerControl implements ServerControl {
   @override
   Future<ServerStatus> stopServer() => _invoke('stopServer');
 
+  @override
+  Future<StorageRoot> getStorageRoot() => _invokeStorage('getStorageRoot');
+
+  @override
+  Future<StorageRoot> chooseStorageRoot() => _invokeStorage('chooseStorageRoot');
+
   Future<ServerStatus> _invoke(String method) async {
     final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
       method,
@@ -99,6 +130,19 @@ class MethodChannelServerControl implements ServerControl {
       );
     }
     return ServerStatus.fromMap(result);
+  }
+
+  Future<StorageRoot> _invokeStorage(String method) async {
+    final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
+      method,
+    );
+    if (result == null) {
+      throw PlatformException(
+        code: 'EMPTY_STORAGE_STATUS',
+        message: 'Android returned no storage access status.',
+      );
+    }
+    return StorageRoot.fromMap(result);
   }
 }
 
@@ -113,8 +157,14 @@ class ServerDashboard extends StatefulWidget {
 
 class _ServerDashboardState extends State<ServerDashboard> {
   late ServerStatus _status = const ServerStatus(status: 'stopped', port: 8080);
+  StorageRoot _storageRoot = const StorageRoot(
+    selected: false,
+    accessible: false,
+    writable: false,
+  );
   StreamSubscription<ServerStatus>? _statusSubscription;
   bool _isBusy = false;
+  bool _isStorageBusy = false;
 
   @override
   void initState() {
@@ -124,6 +174,7 @@ class _ServerDashboardState extends State<ServerDashboard> {
       onError: _showChannelError,
     );
     _refreshStatus();
+    _refreshStorageRoot();
   }
 
   @override
@@ -139,6 +190,32 @@ class _ServerDashboardState extends State<ServerDashboard> {
       _showMessage(error.message ?? 'Unable to read server status.');
     } on Exception catch (error) {
       _showMessage('Unable to read server status: $error');
+    }
+  }
+
+  Future<void> _refreshStorageRoot() async {
+    try {
+      _setStorageRoot(await widget.serverControl.getStorageRoot());
+    } on PlatformException catch (error) {
+      _showMessage(error.message ?? 'Unable to read storage access status.');
+    } on Exception catch (error) {
+      _showMessage('Unable to read storage access status: $error');
+    }
+  }
+
+  Future<void> _chooseStorageRoot() async {
+    setState(() => _isStorageBusy = true);
+    try {
+      _setStorageRoot(await widget.serverControl.chooseStorageRoot());
+      if (mounted) _showMessage('Shared storage folder is ready.');
+    } on PlatformException catch (error) {
+      if (error.code != 'STORAGE_SELECTION_CANCELLED') {
+        _showMessage(error.message ?? 'Unable to select a storage folder.');
+      }
+    } on Exception catch (error) {
+      _showMessage('Unable to select a storage folder: $error');
+    } finally {
+      if (mounted) setState(() => _isStorageBusy = false);
     }
   }
 
@@ -158,6 +235,10 @@ class _ServerDashboardState extends State<ServerDashboard> {
 
   void _setStatus(ServerStatus status) {
     if (mounted) setState(() => _status = status);
+  }
+
+  void _setStorageRoot(StorageRoot storageRoot) {
+    if (mounted) setState(() => _storageRoot = storageRoot);
   }
 
   void _showChannelError(Object error) {
@@ -195,6 +276,8 @@ class _ServerDashboardState extends State<ServerDashboard> {
             children: [
               _buildStatusCard(context),
               const SizedBox(height: 16),
+              _buildStorageCard(context),
+              const SizedBox(height: 16),
               _buildAccessCard(context),
               const SizedBox(height: 16),
               _buildQrCard(context),
@@ -230,6 +313,56 @@ class _ServerDashboardState extends State<ServerDashboard> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStorageCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final status = !_storageRoot.selected
+        ? 'No folder selected'
+        : !_storageRoot.accessible
+        ? 'Access revoked'
+        : _storageRoot.writable
+        ? 'Ready for browsing and file operations'
+        : 'Read-only access';
+    final description = _storageRoot.accessible
+        ? 'Selected folder: ${_storageRoot.name ?? 'Shared storage'}'
+        : 'Choose a shared-storage folder to allow the browser to access it.';
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Shared storage', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 10),
+            Text(status, style: theme.textTheme.titleSmall),
+            const SizedBox(height: 6),
+            Text(description),
+            const SizedBox(height: 8),
+            Text(
+              'Only the selected folder and its children are accessible. '
+              'Android/data and other restricted app folders are not exposed.',
+              style: theme.textTheme.bodySmall,
+            ),
+            const SizedBox(height: 14),
+            OutlinedButton.icon(
+              onPressed: _isStorageBusy ? null : _chooseStorageRoot,
+              icon: _isStorageBusy
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.folder_open),
+              label: Text(
+                _storageRoot.accessible ? 'Change shared folder' : 'Choose shared folder',
+              ),
+            ),
+          ],
         ),
       ),
     );

@@ -12,6 +12,7 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var statusObserver: ((ServerSnapshot) -> Unit)? = null
+    private var storagePickerResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -62,6 +63,8 @@ class MainActivity : FlutterActivity() {
                         )
                     }
                 }
+                "getStorageRoot" -> result.success(StorageDocuments(this).rootStatus().toMap())
+                "chooseStorageRoot" -> chooseStorageRoot(result)
                 else -> result.notImplemented()
             }
         }
@@ -89,11 +92,80 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         statusObserver?.let(ServerRuntime::removeObserver)
         statusObserver = null
+        storagePickerResult?.error(
+            "STORAGE_PICKER_CLOSED",
+            "The folder picker was closed before a folder was selected.",
+            null,
+        )
+        storagePickerResult = null
         super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Android")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_STORAGE_ROOT) return
+
+        val result = storagePickerResult ?: return
+        storagePickerResult = null
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) {
+            result.error("STORAGE_SELECTION_CANCELLED", "No storage folder was selected.", null)
+            return
+        }
+
+        try {
+            StorageTreeGrant.save(this, uri, data.flags)
+            result.success(StorageDocuments(this).rootStatus().toMap())
+        } catch (error: Exception) {
+            result.error(
+                "STORAGE_ACCESS_FAILED",
+                error.localizedMessage ?: "Unable to keep access to the selected folder.",
+                null,
+            )
+        }
+    }
+
+    private fun chooseStorageRoot(result: MethodChannel.Result) {
+        if (storagePickerResult != null) {
+            result.error("STORAGE_PICKER_ACTIVE", "The folder picker is already open.", null)
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
+            )
+        }
+        try {
+            storagePickerResult = result
+            startActivityForResult(intent, REQUEST_STORAGE_ROOT)
+        } catch (error: Exception) {
+            storagePickerResult = null
+            result.error(
+                "STORAGE_PICKER_FAILED",
+                error.localizedMessage ?: "Unable to open the Android folder picker.",
+                null,
+            )
+        }
+    }
+
+    private fun org.json.JSONObject.toMap(): Map<String, Any?> {
+        val result = mutableMapOf<String, Any?>()
+        val keys = keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val value = get(key)
+            result[key] = if (value == org.json.JSONObject.NULL) null else value
+        }
+        return result
     }
 
     private companion object {
         const val METHOD_CHANNEL = "com.example.droidfileserver/server"
         const val EVENT_CHANNEL = "com.example.droidfileserver/server_status"
+        const val REQUEST_STORAGE_ROOT = 8208
     }
 }

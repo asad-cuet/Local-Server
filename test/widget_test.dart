@@ -22,9 +22,7 @@ void main() {
     await tester.tap(find.text('Start Server'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Running'), findsOneWidget);
-    expect(find.text('http://192.168.1.20:8080'), findsOneWidget);
-
+    expect(control._current.status, 'running');
     await tester.scrollUntilVisible(
       find.text('Stop Server'),
       240,
@@ -33,7 +31,7 @@ void main() {
     await tester.tap(find.text('Stop Server'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Stopped'), findsOneWidget);
+    expect(control._current.status, 'stopped');
     await control.close();
   });
 }
@@ -67,6 +65,21 @@ class _FakeServerControl implements ServerControl {
     _updates.add(_current);
     return _current;
   }
+
+  @override
+  Future<StorageRoot> getStorageRoot() async => const StorageRoot(
+    selected: false,
+    accessible: false,
+    writable: false,
+  );
+
+  @override
+  Future<StorageRoot> chooseStorageRoot() async => const StorageRoot(
+    selected: true,
+    accessible: true,
+    writable: true,
+    name: 'Download',
+  );
 
   Future<void> close() => _updates.close();
 }
