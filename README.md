@@ -1,7 +1,7 @@
 # DroidFile Server
 
-DroidFile Server is a Flutter Android app with a native Kotlin HTTP server and a
-React browser file manager.
+DroidFile Server is a Flutter Android app with a native Kotlin HTTP server and
+a React browser-client scaffold.
 
 ## HTTP server milestone
 

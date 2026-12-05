@@ -7,13 +7,18 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import java.io.IOException
 import java.net.BindException
 import java.net.Inet4Address
 
 class FileServerService : Service() {
+    private val serverLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     @Volatile
     private var stopping = false
 
@@ -32,7 +37,7 @@ class FileServerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopSelf(startId)
+            mainHandler.post { stopSelfResult(startId) }
             return START_NOT_STICKY
         }
 
@@ -41,15 +46,17 @@ class FileServerService : Service() {
 
         val address = WifiAddress.get(this)
         if (address == null) {
-            fail("Connect to a Wi-Fi network with a private IPv4 address, then try again.")
-            stopSelf(startId)
+            fail(
+                "Connect to a Wi-Fi network with a private IPv4 address, then try again.",
+                startId,
+            )
             return START_NOT_STICKY
         }
 
         stopping = false
         failureMessage = null
         ServerRuntime.update("starting", address)
-        serverThread = Thread({ runServer(address) }, "droidfile-http-server").apply {
+        serverThread = Thread({ runServer(address, startId) }, "droidfile-http-server").apply {
             isDaemon = true
             start()
         }
@@ -57,9 +64,11 @@ class FileServerService : Service() {
     }
 
     override fun onDestroy() {
-        stopping = true
-        activeServer?.close()
-        activeServer = null
+        synchronized(serverLock) {
+            stopping = true
+            activeServer?.close()
+            activeServer = null
+        }
         serverThread = null
 
         val error = failureMessage
@@ -73,42 +82,63 @@ class FileServerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun runServer(address: Inet4Address) {
-        val         server = EmbeddedHttpServer(address, SERVER_PORT)
+    private fun runServer(address: Inet4Address, startId: Int) {
+        val server = EmbeddedHttpServer(address, SERVER_PORT)
         try {
-            server.start()
-            activeServer = server
-            ServerRuntime.update("running", address)
+            synchronized(serverLock) {
+                if (stopping) return
+                server.start()
+                activeServer = server
+                ServerRuntime.update("running", address)
+            }
             val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-            notificationManager.notify(
-                NOTIFICATION_ID,
-                buildNotification("http://${address.hostAddress}:$PORT"),
-            )
+            if (!stopping) {
+                notificationManager.notify(
+                    NOTIFICATION_ID,
+                    buildNotification("http://${address.hostAddress}:$SERVER_PORT"),
+                )
+            }
             server.awaitTermination()
-            if (!stopping) fail("The HTTP server stopped unexpectedly.")
+            if (!stopping) fail("The HTTP server stopped unexpectedly.", startId)
         } catch (error: BindException) {
-            Log.e(TAG, "Port $PORT is already occupied on ${address.hostAddress}", error)
-            fail("Port $PORT is already in use. Stop the other server and try again.")
+            if (!stopping) {
+                Log.e(TAG, "Port $SERVER_PORT is already occupied on ${address.hostAddress}", error)
+                fail(
+                    "Port $SERVER_PORT is already in use. Stop the other server and try again.",
+                    startId,
+                )
+            }
         } catch (error: IOException) {
             if (!stopping) {
                 Log.e(TAG, "Unable to bind the HTTP server to ${address.hostAddress}", error)
-                fail("Unable to start the HTTP server: ${error.localizedMessage ?: "network error"}")
+                fail(
+                    "Unable to start the HTTP server: ${error.localizedMessage ?: "network error"}",
+                    startId,
+                )
             }
         } catch (error: RuntimeException) {
             if (!stopping) {
                 Log.e(TAG, "Unexpected HTTP server failure", error)
-                fail("Unable to start the HTTP server: ${error.localizedMessage ?: "unexpected error"}")
+                fail(
+                    "Unable to start the HTTP server: ${error.localizedMessage ?: "unexpected error"}",
+                    startId,
+                )
             }
         } finally {
-            server.close()
-            activeServer = null
+            synchronized(serverLock) {
+                server.close()
+                if (activeServer === server) activeServer = null
+            }
         }
     }
 
-    private fun fail(message: String) {
-        failureMessage = message
-        ServerRuntime.update("error", WifiAddress.get(this), message)
-        stopSelf()
+    private fun fail(message: String, startId: Int) {
+        synchronized(serverLock) {
+            if (stopping) return
+            failureMessage = message
+            ServerRuntime.update("error", WifiAddress.get(this), message)
+        }
+        mainHandler.post { stopSelfResult(startId) }
     }
 
     private fun createNotificationChannel() {
@@ -166,6 +196,5 @@ class FileServerService : Service() {
         const val CHANNEL_ID = "droidfile_server"
         const val NOTIFICATION_ID = 8080
         const val ACTION_STOP = "com.example.droidfileserver.action.STOP_SERVER"
-        const val PORT = 8080
     }
 }

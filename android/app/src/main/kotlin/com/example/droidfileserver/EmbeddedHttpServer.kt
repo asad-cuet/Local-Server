@@ -38,6 +38,7 @@ internal class EmbeddedHttpServer(
 
     @Throws(IOException::class)
     fun start() {
+        serverSocket.reuseAddress = false
         serverSocket.bind(InetSocketAddress(address, port), 16)
         running = true
         acceptThread = Thread(::acceptClients, "droidfile-http-accept").apply {
