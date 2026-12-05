@@ -7,7 +7,7 @@ SAF-backed storage access, and a React browser file manager.
 
 The Android foreground service listens on port `8080`, bound only to the
 phone's active private Wi-Fi IPv4 address. The Flutter dashboard shows the IP,
-URL, server status, and a QR code, with controls to start and stop the service.
+URL, server status, and controls to start and stop the service.
 The server serves the bundled browser file manager at `/`, exposes `/health`,
 and provides authenticated file APIs under `/api/v1`.
 
@@ -44,10 +44,12 @@ downloads are streamed; downloads support single HTTP byte ranges.
 The authenticated API includes:
 
 - `GET /api/v1/storage/status`
-- `GET /api/v1/files/list?path=&offset=0&limit=100`
+- `GET /api/v1/files/list?path=&offset=0&limit=100&sort=newest`
 - `GET /api/v1/files/info?path=`
-- `GET /api/v1/files/search?q=`
+- `GET /api/v1/files/search?q=&sort=newest`
 - `GET /api/v1/files/download?path=`
+- `GET /api/v1/files/thumbnail?path=&size=256`
+- `GET /api/v1/files/preview?path=` (inline image preview)
 - `POST /api/v1/files/upload?path=&name=` (raw file body)
 - `POST /api/v1/files/create-folder` (`{"path":"","name":"New folder"}`)
 - `POST /api/v1/files/rename` (`{"path":"old-name","name":"new-name"}`)
@@ -57,12 +59,16 @@ The authenticated API includes:
 
 All paths are relative to the selected SAF folder and are resolved through the
 document provider; they are not unrestricted filesystem paths.
+The `sort` value can be `newest`, `oldest`, `name-asc`, `name-desc`, `largest`,
+or `smallest`. Sorting is applied before pagination, keeps folders before files,
+and uses the original modification timestamps reported by the Android document
+provider.
 
 ## Run and test
 
 1. Connect the Android phone and Windows PC to the same Wi-Fi network.
 2. Install and launch the app, then tap **Start Server**.
-3. Use the dashboard's access URL in Windows Chrome, or scan the QR code.
+3. Use the dashboard's access URL in Windows Chrome.
 4. Enter the credentials above when Chrome prompts.
 5. To test the health route, open `http://<phone-ip>:8080/health` in Chrome.
    It should return `{"status":"ok","service":"DroidFile Server"}`.
@@ -97,7 +103,11 @@ client. The standalone Vite dev server is not connected to the phone's SAF API.
 
 The server uses Internet and network-state permissions plus a
 `connectedDevice` foreground service. Android may require notification access
-for the ongoing service notification to appear in the notification shade. The
-server requires an active Wi-Fi connection with a private IPv4 address. File
-access is granted by the Android folder picker and does not use broad
+for the ongoing service notification to appear in the notification shade.
+Optional **Auto-start after reboot** is disabled by default and requires
+notifications to be allowed. Android or a device manufacturer may prevent
+automatic startup; if so, open the app and start the server manually. The
+service waits for Wi-Fi after a reboot, but automatic startup is not guaranteed.
+The server requires an active Wi-Fi connection with a private IPv4 address.
+File access is granted by the Android folder picker and does not use broad
 `MANAGE_EXTERNAL_STORAGE` access.

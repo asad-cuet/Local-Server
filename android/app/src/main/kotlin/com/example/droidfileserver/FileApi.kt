@@ -14,6 +14,7 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
 internal class FileApi(context: Context) {
+    private val appContext = context.applicationContext
     private val storage = StorageDocuments(context)
 
     fun handle(
@@ -55,6 +56,17 @@ internal class FileApi(context: Context) {
                     search(requestUri, socket, sendResponse)
                 path == "/api/v1/files/download" && method == "GET" ->
                     download(requestUri, headers, socket, sendResponse, sendStreamResponse)
+                path == "/api/v1/files/preview" && method == "GET" ->
+                    download(
+                        requestUri,
+                        headers,
+                        socket,
+                        sendResponse,
+                        sendStreamResponse,
+                        inline = true,
+                    )
+                path == "/api/v1/files/thumbnail" && method == "GET" ->
+                    thumbnail(requestUri, headers, socket, sendResponse)
                 path == "/api/v1/files/upload" && method == "POST" ->
                     upload(requestUri, headers, input, socket, sendResponse)
                 path == "/api/v1/files/create-folder" && method == "POST" ->
@@ -73,7 +85,9 @@ internal class FileApi(context: Context) {
                         "/api/v1/files/list",
                         "/api/v1/files/info",
                         "/api/v1/files/search",
-                        "/api/v1/files/download" -> "GET"
+                        "/api/v1/files/download",
+                        "/api/v1/files/preview",
+                        "/api/v1/files/thumbnail" -> "GET"
                         "/api/v1/files/delete" -> "DELETE"
                         else -> "POST"
                     }
@@ -127,7 +141,13 @@ internal class FileApi(context: Context) {
     ) {
         val offset = queryInt(requestUri, "offset", DEFAULT_OFFSET)
         val limit = queryInt(requestUri, "limit", DEFAULT_LIMIT)
-        val page = storage.list(requestUri.getQueryParameter("path"), offset, limit)
+        val sortOrder = FileSortOrder.fromQuery(requestUri.getQueryParameter("sort"))
+        val page = storage.list(
+            requestUri.getQueryParameter("path"),
+            offset,
+            limit,
+            sortOrder,
+        )
         val items = JSONArray()
         page.items.forEach { items.put(it.toJson()) }
         val data = JSONObject()
@@ -156,7 +176,14 @@ internal class FileApi(context: Context) {
             ?: throw ApiRequestException(400, "Search text is required.")
         val offset = queryInt(requestUri, "offset", DEFAULT_OFFSET)
         val limit = queryInt(requestUri, "limit", DEFAULT_LIMIT)
-        val page = storage.search(query, requestUri.getQueryParameter("path"), offset, limit)
+        val sortOrder = FileSortOrder.fromQuery(requestUri.getQueryParameter("sort"))
+        val page = storage.search(
+            query,
+            requestUri.getQueryParameter("path"),
+            offset,
+            limit,
+            sortOrder,
+        )
         val items = JSONArray()
         page.items.forEach { items.put(it.toJson()) }
         val data = JSONObject()
@@ -190,6 +217,7 @@ internal class FileApi(context: Context) {
             Map<String, String>,
             (OutputStream) -> Unit,
         ) -> Unit,
+        inline: Boolean = false,
     ) {
         val (record, input) = storage.openRead(requestUri.getQueryParameter("path"))
         input.use { stream ->
@@ -197,7 +225,7 @@ internal class FileApi(context: Context) {
             val contentLength = if (range == null) record.size else range.length
             val responseHeaders = mutableMapOf(
                 "Accept-Ranges" to "bytes",
-                "Content-Disposition" to contentDisposition(record.name),
+                "Content-Disposition" to contentDisposition(record.name, inline),
             )
             if (range != null) {
                 responseHeaders["Content-Range"] = "bytes ${range.start}-${range.end}/${record.size}"
@@ -222,6 +250,62 @@ internal class FileApi(context: Context) {
             }
         }
     }
+
+    private fun thumbnail(
+        requestUri: Uri,
+        headers: Map<String, String>,
+        socket: Socket,
+        sendResponse: (
+            Socket,
+            Int,
+            String,
+            String,
+            ByteArray,
+            Map<String, String>,
+        ) -> Unit,
+    ) {
+        val size = queryInt(requestUri, "size", ThumbnailCache.DEFAULT_SIZE)
+        if (size !in ThumbnailCache.MIN_SIZE..ThumbnailCache.MAX_SIZE) {
+            throw ApiRequestException(
+                400,
+                "Thumbnail size must be from ${ThumbnailCache.MIN_SIZE} to ${ThumbnailCache.MAX_SIZE} pixels.",
+            )
+        }
+        val record = storage.info(requestUri.getQueryParameter("path"))
+        if (record.isDirectory || !record.mimeType.startsWith("image/", ignoreCase = true)) {
+            throw StorageAccessException(415, "This file type cannot be previewed.")
+        }
+        val etag = if (ThumbnailCache.isCacheable(record)) {
+            ThumbnailCache.etag(record, size)
+        } else {
+            null
+        }
+        val responseHeaders = mutableMapOf(
+            "Cache-Control" to if (etag == null) "private, no-store" else "private, max-age=0, must-revalidate",
+            "Vary" to "Authorization",
+        )
+        if (etag != null) responseHeaders["ETag"] = etag
+        if (etag != null && matchesEtag(headers["if-none-match"], etag)) {
+            sendResponse(
+                socket,
+                304,
+                "Not Modified",
+                "image/jpeg",
+                ByteArray(0),
+                responseHeaders,
+            )
+            return
+        }
+
+        val image = ThumbnailCache.get(appContext, record, size)
+        sendResponse(socket, 200, "OK", "image/jpeg", image, responseHeaders)
+    }
+
+    private fun matchesEtag(header: String?, etag: String): Boolean =
+        header?.split(',')?.any { value ->
+            val candidate = value.trim()
+            candidate == "*" || candidate == etag || candidate.removePrefix("W/") == etag
+        } == true
 
     private fun upload(
         requestUri: Uri,
@@ -461,9 +545,10 @@ internal class FileApi(context: Context) {
         }
     }
 
-    private fun contentDisposition(name: String): String {
+    private fun contentDisposition(name: String, inline: Boolean = false): String {
         val encoded = URLEncoder.encode(name, StandardCharsets.UTF_8.name()).replace("+", "%20")
-        return "attachment; filename*=UTF-8''$encoded"
+        val disposition = if (inline) "inline" else "attachment"
+        return "$disposition; filename*=UTF-8''$encoded"
     }
 
     private fun sendJson(
@@ -528,6 +613,7 @@ internal class FileApi(context: Context) {
     private fun reason(statusCode: Int): String = when (statusCode) {
         200 -> "OK"
         201 -> "Created"
+        304 -> "Not Modified"
         206 -> "Partial Content"
         400 -> "Bad Request"
         403 -> "Forbidden"
@@ -536,6 +622,7 @@ internal class FileApi(context: Context) {
         409 -> "Conflict"
         411 -> "Length Required"
         413 -> "Payload Too Large"
+        415 -> "Unsupported Media Type"
         416 -> "Range Not Satisfiable"
         501 -> "Not Implemented"
         507 -> "Insufficient Storage"
@@ -565,6 +652,8 @@ internal class FileApi(context: Context) {
             "/api/v1/files/info",
             "/api/v1/files/search",
             "/api/v1/files/download",
+            "/api/v1/files/preview",
+            "/api/v1/files/thumbnail",
             "/api/v1/files/upload",
             "/api/v1/files/create-folder",
             "/api/v1/files/rename",

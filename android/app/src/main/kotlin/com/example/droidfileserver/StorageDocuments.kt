@@ -10,7 +10,9 @@ import android.webkit.MimeTypeMap
 import android.util.Log
 import org.json.JSONObject
 import java.io.IOException
+import java.text.Collator
 import java.util.ArrayDeque
+import java.util.Locale
 
 internal class StorageAccessException(
     val statusCode: Int,
@@ -52,6 +54,59 @@ internal data class SearchPage(
     val limit: Int,
     val truncated: Boolean,
 )
+
+internal enum class FileSortOrder {
+    NEWEST,
+    OLDEST,
+    NAME_ASC,
+    NAME_DESC,
+    LARGEST,
+    SMALLEST;
+
+    fun comparator(): Comparator<FileRecord> {
+        val collator = Collator.getInstance(Locale.ROOT).apply {
+            strength = Collator.PRIMARY
+        }
+        return Comparator { first, second ->
+            if (first.isDirectory != second.isDirectory) {
+                return@Comparator if (first.isDirectory) -1 else 1
+            }
+
+            val comparison = when (this) {
+                NEWEST -> compareNullable(first.lastModified, second.lastModified, descending = true)
+                OLDEST -> compareNullable(first.lastModified, second.lastModified, descending = false)
+                NAME_ASC -> compareNames(first.name, second.name, collator)
+                NAME_DESC -> compareNames(second.name, first.name, collator)
+                LARGEST -> compareNullable(first.size, second.size, descending = true)
+                SMALLEST -> compareNullable(first.size, second.size, descending = false)
+            }
+            if (comparison != 0) comparison else compareNames(first.name, second.name, collator)
+        }
+    }
+
+    companion object {
+        fun fromQuery(value: String?): FileSortOrder = when (value) {
+            null, "newest" -> NEWEST
+            "oldest" -> OLDEST
+            "name-asc" -> NAME_ASC
+            "name-desc" -> NAME_DESC
+            "largest" -> LARGEST
+            "smallest" -> SMALLEST
+            else -> throw StorageAccessException(400, "The sort order is invalid.")
+        }
+
+        private fun compareNullable(first: Long?, second: Long?, descending: Boolean): Int {
+            if (first == null) return if (second == null) 0 else 1
+            if (second == null) return -1
+            return if (descending) second.compareTo(first) else first.compareTo(second)
+        }
+
+        private fun compareNames(first: String, second: String, collator: Collator): Int {
+            val comparison = collator.compare(first, second)
+            return if (comparison != 0) comparison else first.compareTo(second)
+        }
+    }
+}
 
 internal object StorageTreeGrant {
     private const val PREFERENCES = "droidfile_storage"
@@ -118,23 +173,31 @@ internal class StorageDocuments(context: Context) {
             .put("name", rootName)
     }
 
-    fun list(path: String?, offset: Int, limit: Int): FilePage {
+    fun list(
+        path: String?,
+        offset: Int,
+        limit: Int,
+        sortOrder: FileSortOrder,
+    ): FilePage {
         validatePage(offset, limit)
         val parent = resolve(path)
         requireDirectory(parent)
 
-        val entries = ArrayList<FileRecord>(limit)
-        var total = 0
-        forEachChild(parent) { child ->
-            if (total >= offset && entries.size < limit) entries.add(child)
-            total++
-        }
-        return FilePage(entries, total, offset, limit)
+        val entries = ArrayList<FileRecord>()
+        forEachChild(parent) { entries.add(it) }
+        entries.sortWith(sortOrder.comparator())
+        return FilePage(entries.drop(offset).take(limit), entries.size, offset, limit)
     }
 
     fun info(path: String?): FileRecord = resolve(path)
 
-    fun search(query: String, path: String?, offset: Int, limit: Int): SearchPage {
+    fun search(
+        query: String,
+        path: String?,
+        offset: Int,
+        limit: Int,
+        sortOrder: FileSortOrder,
+    ): SearchPage {
         validatePage(offset, limit)
         if (query.isBlank() || query.length > MAX_SEARCH_LENGTH) {
             throw StorageAccessException(400, "Search text must be between 1 and $MAX_SEARCH_LENGTH characters.")
@@ -144,23 +207,20 @@ internal class StorageDocuments(context: Context) {
 
         val pending = ArrayDeque<FileRecord>()
         pending.add(start)
-        val matches = ArrayList<FileRecord>(limit)
-        var total = 0
+        val matches = ArrayList<FileRecord>()
         var visited = 0
         while (pending.isNotEmpty() && visited < MAX_SEARCH_NODES) {
             val directory = pending.removeFirst()
             forEachChild(directory) { child ->
                 visited++
-                if (child.name.contains(query, ignoreCase = true)) {
-                    if (total >= offset && matches.size < limit) matches.add(child)
-                    total++
-                }
+                if (child.name.contains(query, ignoreCase = true)) matches.add(child)
                 if (child.isDirectory && visited < MAX_SEARCH_NODES) pending.addLast(child)
             }
         }
+        matches.sortWith(sortOrder.comparator())
         return SearchPage(
-            items = matches,
-            total = total,
+            items = matches.drop(offset).take(limit),
+            total = matches.size,
             offset = offset,
             limit = limit,
             truncated = pending.isNotEmpty() || visited >= MAX_SEARCH_NODES,
@@ -432,7 +492,7 @@ internal class StorageDocuments(context: Context) {
                         } else {
                             it.getLong(sizeColumn)
                         },
-                        mimeType = mime ?: mimeTypeFor(name, isDirectory),
+                        mimeType = resolvedMimeType(name, mime, isDirectory),
                         lastModified = if (modifiedColumn < 0 || it.isNull(modifiedColumn)) {
                             null
                         } else {
@@ -476,7 +536,7 @@ internal class StorageDocuments(context: Context) {
                 } else {
                     it.getLong(sizeColumn)
                 },
-                mimeType = mime ?: mimeTypeFor(name, isDirectory),
+                mimeType = resolvedMimeType(name, mime, isDirectory),
                 lastModified = if (modifiedColumn < 0 || it.isNull(modifiedColumn)) {
                     null
                 } else {
@@ -549,6 +609,19 @@ internal class StorageDocuments(context: Context) {
         val extension = name.substringAfterLast('.', "").lowercase()
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
             ?: "application/octet-stream"
+    }
+
+    private fun resolvedMimeType(
+        name: String,
+        providerMimeType: String?,
+        isDirectory: Boolean,
+    ): String {
+        if (isDirectory) return Document.MIME_TYPE_DIR
+        val inferred = mimeTypeFor(name, false)
+        if (inferred.startsWith("image/")) return inferred
+        return providerMimeType
+            ?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+            ?: inferred
     }
 
     private fun joinPath(parent: String, name: String): String =

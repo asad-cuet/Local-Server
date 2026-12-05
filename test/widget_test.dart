@@ -71,6 +71,34 @@ void main() {
     await control.close();
   });
 
+  testWidgets('automatic startup is disabled by default and can be enabled', (
+    WidgetTester tester,
+  ) async {
+    final control = _FakeServerControl();
+    await tester.pumpWidget(DroidFileServerApp(serverControl: control));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('calculator-expression')),
+      '723427',
+    );
+    await _pressEquals(tester);
+    await tester.pumpAndSettle();
+
+    final autoStartSwitch = find.byKey(const ValueKey('auto-start-switch'));
+    await tester.scrollUntilVisible(
+      autoStartSwitch,
+      240,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(tester.widget<SwitchListTile>(autoStartSwitch).value, isFalse);
+    await tester.tap(autoStartSwitch);
+    await tester.pumpAndSettle();
+    expect(control._autoStartEnabled, isTrue);
+    expect(tester.widget<SwitchListTile>(autoStartSwitch).value, isTrue);
+
+    await control.close();
+  });
+
   testWidgets('incorrect shortcut-like expressions calculate normally', (
     WidgetTester tester,
   ) async {
@@ -128,6 +156,7 @@ class _FakeServerControl implements ServerControl {
       StreamController<ServerStatus>.broadcast();
 
   ServerStatus _current = const ServerStatus(status: 'stopped', port: 8080);
+  bool _autoStartEnabled = false;
 
   @override
   Stream<ServerStatus> get statusUpdates => _updates.stream;
@@ -164,6 +193,22 @@ class _FakeServerControl implements ServerControl {
     writable: true,
     name: 'Download',
   );
+
+  @override
+  Future<AutoStartSettings> getAutoStartSettings() async =>
+      AutoStartSettings(enabled: _autoStartEnabled, notificationsEnabled: true);
+
+  @override
+  Future<AutoStartSettings> setAutoStartEnabled(bool enabled) async {
+    _autoStartEnabled = enabled;
+    return getAutoStartSettings();
+  }
+
+  @override
+  Future<bool> requestNotificationPermission() async => true;
+
+  @override
+  Future<void> openNotificationSettings() async {}
 
   Future<void> close() => _updates.close();
 }

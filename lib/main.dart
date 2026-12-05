@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:qr_flutter/qr_flutter.dart';
 
 import 'calculator_expression.dart';
 
@@ -311,32 +310,10 @@ class _ScientificCalculatorScreenState
                 children: [
                   Card(
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+                      padding: const EdgeInsets.fromLTRB(18, 18, 18, 20),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.calculate_outlined,
-                                color: theme.colorScheme.primary,
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                'SCIENTIFIC',
-                                style: theme.textTheme.labelLarge?.copyWith(
-                                  letterSpacing: 1.2,
-                                  color: theme.colorScheme.primary,
-                                ),
-                              ),
-                              const Spacer(),
-                              Text(
-                                _angleMode == AngleMode.degrees ? 'DEG' : 'RAD',
-                                style: theme.textTheme.labelMedium,
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
                           TextField(
                             key: const ValueKey('calculator-expression'),
                             controller: _expressionController,
@@ -504,6 +481,7 @@ class ServerStatus {
 
   bool get isRunning => status == 'running';
   bool get isStarting => status == 'starting';
+  bool get isWaitingForWifi => status == 'waitingForWifi';
 }
 
 class StorageRoot {
@@ -529,6 +507,25 @@ class StorageRoot {
   final String? name;
 }
 
+class AutoStartSettings {
+  const AutoStartSettings({
+    required this.enabled,
+    required this.notificationsEnabled,
+    this.bootMessage,
+  });
+
+  factory AutoStartSettings.fromMap(Map<Object?, Object?> map) =>
+      AutoStartSettings(
+        enabled: map['enabled'] as bool? ?? false,
+        notificationsEnabled: map['notificationsEnabled'] as bool? ?? false,
+        bootMessage: map['bootMessage'] as String?,
+      );
+
+  final bool enabled;
+  final bool notificationsEnabled;
+  final String? bootMessage;
+}
+
 abstract interface class ServerControl {
   Stream<ServerStatus> get statusUpdates;
   Future<ServerStatus> getServerStatus();
@@ -536,6 +533,10 @@ abstract interface class ServerControl {
   Future<ServerStatus> stopServer();
   Future<StorageRoot> getStorageRoot();
   Future<StorageRoot> chooseStorageRoot();
+  Future<AutoStartSettings> getAutoStartSettings();
+  Future<AutoStartSettings> setAutoStartEnabled(bool enabled);
+  Future<bool> requestNotificationPermission();
+  Future<void> openNotificationSettings();
 }
 
 class MethodChannelServerControl implements ServerControl {
@@ -569,6 +570,34 @@ class MethodChannelServerControl implements ServerControl {
   Future<StorageRoot> chooseStorageRoot() =>
       _invokeStorage('chooseStorageRoot');
 
+  @override
+  Future<AutoStartSettings> getAutoStartSettings() =>
+      _invokeAutoStart('getAutoStartSettings');
+
+  @override
+  Future<AutoStartSettings> setAutoStartEnabled(bool enabled) async {
+    final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
+      'setAutoStartEnabled',
+      {'enabled': enabled},
+    );
+    if (result == null) {
+      throw PlatformException(
+        code: 'EMPTY_AUTO_START_SETTINGS',
+        message: 'Android returned no automatic startup settings.',
+      );
+    }
+    return AutoStartSettings.fromMap(result);
+  }
+
+  @override
+  Future<bool> requestNotificationPermission() async =>
+      await _methodChannel.invokeMethod<bool>('requestNotificationPermission') ??
+      false;
+
+  @override
+  Future<void> openNotificationSettings() =>
+      _methodChannel.invokeMethod<void>('openNotificationSettings');
+
   Future<ServerStatus> _invoke(String method) async {
     final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
       method,
@@ -594,6 +623,19 @@ class MethodChannelServerControl implements ServerControl {
     }
     return StorageRoot.fromMap(result);
   }
+
+  Future<AutoStartSettings> _invokeAutoStart(String method) async {
+    final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
+      method,
+    );
+    if (result == null) {
+      throw PlatformException(
+        code: 'EMPTY_AUTO_START_SETTINGS',
+        message: 'Android returned no automatic startup settings.',
+      );
+    }
+    return AutoStartSettings.fromMap(result);
+  }
 }
 
 class ServerDashboard extends StatefulWidget {
@@ -612,9 +654,14 @@ class _ServerDashboardState extends State<ServerDashboard> {
     accessible: false,
     writable: false,
   );
+  AutoStartSettings _autoStartSettings = const AutoStartSettings(
+    enabled: false,
+    notificationsEnabled: false,
+  );
   StreamSubscription<ServerStatus>? _statusSubscription;
   bool _isBusy = false;
   bool _isStorageBusy = false;
+  bool _isAutoStartBusy = false;
 
   @override
   void initState() {
@@ -625,6 +672,7 @@ class _ServerDashboardState extends State<ServerDashboard> {
     );
     _refreshStatus();
     _refreshStorageRoot();
+    _refreshAutoStartSettings();
   }
 
   @override
@@ -653,6 +701,57 @@ class _ServerDashboardState extends State<ServerDashboard> {
     }
   }
 
+  Future<void> _refreshAutoStartSettings() async {
+    try {
+      final settings = await widget.serverControl.getAutoStartSettings();
+      if (mounted) setState(() => _autoStartSettings = settings);
+    } on PlatformException catch (error) {
+      _showMessage(error.message ?? 'Unable to read automatic startup settings.');
+    } on Exception catch (error) {
+      _showMessage('Unable to read automatic startup settings: $error');
+    }
+  }
+
+  Future<void> _setAutoStartEnabled(bool enabled) async {
+    setState(() => _isAutoStartBusy = true);
+    try {
+      AutoStartSettings settings;
+      try {
+        settings = await widget.serverControl.setAutoStartEnabled(enabled);
+      } on PlatformException catch (error) {
+        if (!enabled || error.code != 'NOTIFICATION_PERMISSION_REQUIRED') {
+          rethrow;
+        }
+        final granted = await widget.serverControl.requestNotificationPermission();
+        if (!granted) {
+          await _refreshAutoStartSettings();
+          _showMessage(
+            'Allow server notifications in Android settings to enable auto-start.',
+          );
+          return;
+        }
+        settings = await widget.serverControl.setAutoStartEnabled(true);
+      }
+      if (mounted) setState(() => _autoStartSettings = settings);
+    } on PlatformException catch (error) {
+      _showMessage(error.message ?? 'Unable to update automatic startup.');
+    } on Exception catch (error) {
+      _showMessage('Unable to update automatic startup: $error');
+    } finally {
+      if (mounted) setState(() => _isAutoStartBusy = false);
+    }
+  }
+
+  Future<void> _openNotificationSettings() async {
+    try {
+      await widget.serverControl.openNotificationSettings();
+    } on PlatformException catch (error) {
+      _showMessage(error.message ?? 'Unable to open notification settings.');
+    } on Exception catch (error) {
+      _showMessage('Unable to open notification settings: $error');
+    }
+  }
+
   Future<void> _chooseStorageRoot() async {
     setState(() => _isStorageBusy = true);
     try {
@@ -674,7 +773,29 @@ class _ServerDashboardState extends State<ServerDashboard> {
     try {
       _setStatus(await action());
     } on PlatformException catch (error) {
-      _showMessage(error.message ?? 'The server request failed.');
+      if (error.code == 'NOTIFICATION_PERMISSION_REQUIRED') {
+        try {
+          final granted = await widget.serverControl
+              .requestNotificationPermission();
+          if (granted) {
+            _setStatus(await action());
+          } else {
+            await _refreshAutoStartSettings();
+            _showMessage(
+              'Allow server notifications in Android settings before starting.',
+            );
+          }
+        } on PlatformException catch (permissionError) {
+          _showMessage(
+            permissionError.message ??
+                'The server notification permission request failed.',
+          );
+        } on Exception catch (permissionError) {
+          _showMessage('The server notification permission request failed: $permissionError');
+        }
+      } else {
+        _showMessage(error.message ?? 'The server request failed.');
+      }
       await _refreshStatus();
     } on Exception catch (error) {
       _showMessage('The server request failed: $error');
@@ -727,30 +848,25 @@ class _ServerDashboardState extends State<ServerDashboard> {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 720),
           child: ListView(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.all(16),
             children: [
               _buildStatusCard(context),
-              const SizedBox(height: 16),
-              _buildStorageCard(context),
-              const SizedBox(height: 16),
-              _buildAccessCard(context),
-              const SizedBox(height: 16),
-              _buildQrCard(context),
-              const SizedBox(height: 16),
-              Text(
-                'Browser access uses HTTP Basic Authentication. '
-                'Credentials and traffic are not encrypted on local HTTP; '
-                'use a trusted Wi-Fi network.',
-                style: Theme.of(context).textTheme.bodySmall,
-                textAlign: TextAlign.center,
-              ),
               const SizedBox(height: 12),
+              _buildAccessCard(context),
+              const SizedBox(height: 12),
+              _buildStorageCard(context),
+              const SizedBox(height: 12),
+              _buildAutoStartCard(context),
+              const SizedBox(height: 16),
               Wrap(
                 alignment: WrapAlignment.center,
                 spacing: 12,
                 runSpacing: 12,
                 children: [
                   FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(156, 48),
+                    ),
                     onPressed: !_isBusy && canStart
                         ? () => _runAction(widget.serverControl.startServer)
                         : null,
@@ -758,6 +874,9 @@ class _ServerDashboardState extends State<ServerDashboard> {
                     label: const Text('Start Server'),
                   ),
                   OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(156, 48),
+                    ),
                     onPressed: !_isBusy && !isStopped
                         ? () => _runAction(widget.serverControl.stopServer)
                         : null,
@@ -765,6 +884,12 @@ class _ServerDashboardState extends State<ServerDashboard> {
                     label: const Text('Stop Server'),
                   ),
                 ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Use a trusted Wi-Fi network. Local HTTP does not encrypt credentials or file contents.',
+                style: Theme.of(context).textTheme.bodySmall,
+                textAlign: TextAlign.center,
               ),
             ],
           ),
@@ -778,32 +903,40 @@ class _ServerDashboardState extends State<ServerDashboard> {
     final status = !_storageRoot.selected
         ? 'No folder selected'
         : !_storageRoot.accessible
-        ? 'Access revoked'
+        ? 'Permission unavailable'
         : _storageRoot.writable
-        ? 'Ready for browsing and file operations'
+        ? 'Read and write'
         : 'Read-only access';
-    final description = _storageRoot.accessible
-        ? 'Selected folder: ${_storageRoot.name ?? 'Shared storage'}'
-        : 'Choose a shared-storage folder to allow the browser to access it.';
 
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        padding: const EdgeInsets.all(16),
+        child: Row(
           children: [
-            Text('Shared storage', style: theme.textTheme.titleMedium),
-            const SizedBox(height: 10),
-            Text(status, style: theme.textTheme.titleSmall),
-            const SizedBox(height: 6),
-            Text(description),
-            const SizedBox(height: 8),
-            Text(
-              'Only the selected folder and its children are accessible. '
-              'Android/data and other restricted app folders are not exposed.',
-              style: theme.textTheme.bodySmall,
+            Icon(Icons.folder_outlined, color: theme.colorScheme.primary),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _storageRoot.accessible
+                        ? _storageRoot.name ?? 'Selected folder'
+                        : 'Choose a folder',
+                    style: theme.textTheme.titleSmall,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 3),
+                  Text(status, style: theme.textTheme.bodySmall),
+                  const SizedBox(height: 3),
+                  Text(
+                    'Only this folder and its descendants are accessible.',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ],
+              ),
             ),
-            const SizedBox(height: 14),
             OutlinedButton.icon(
               onPressed: _isStorageBusy ? null : _chooseStorageRoot,
               icon: _isStorageBusy
@@ -813,11 +946,7 @@ class _ServerDashboardState extends State<ServerDashboard> {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.folder_open),
-              label: Text(
-                _storageRoot.accessible
-                    ? 'Change shared folder'
-                    : 'Choose shared folder',
-              ),
+              label: Text(_storageRoot.accessible ? 'Change' : 'Choose'),
             ),
           ],
         ),
@@ -829,8 +958,11 @@ class _ServerDashboardState extends State<ServerDashboard> {
     final theme = Theme.of(context);
     final isRunning = _status.isRunning;
     final isStarting = _status.isStarting;
+    final isWaiting = _status.isWaitingForWifi;
     final color = isRunning
         ? Colors.green
+        : isWaiting
+        ? Colors.orange
         : _status.status == 'error'
         ? theme.colorScheme.error
         : theme.colorScheme.outline;
@@ -838,22 +970,25 @@ class _ServerDashboardState extends State<ServerDashboard> {
       'running' => 'Running',
       'starting' => 'Starting',
       'stopping' => 'Stopping',
+      'waitingForWifi' => 'Waiting for Wi-Fi',
       'error' => 'Error',
       _ => 'Stopped',
     };
 
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(20),
+        padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Server status', style: theme.textTheme.titleMedium),
-            const SizedBox(height: 14),
             Row(
               children: [
                 Icon(
-                  isRunning ? Icons.check_circle : Icons.circle,
+                  isRunning
+                      ? Icons.check_circle
+                      : isWaiting
+                      ? Icons.wifi_find
+                      : Icons.circle,
                   color: color,
                   size: 18,
                 ),
@@ -864,10 +999,20 @@ class _ServerDashboardState extends State<ServerDashboard> {
                   const SizedBox(
                     width: 22,
                     height: 22,
-                    child: CircularProgressIndicator(strokeWidth: 2),
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      value: null,
+                    ),
                   ),
               ],
             ),
+            if (isWaiting) ...[
+              const SizedBox(height: 8),
+              Text(
+                'The server will start when Wi-Fi becomes available.',
+                style: theme.textTheme.bodySmall,
+              ),
+            ],
             if (_status.errorMessage case final message?) ...[
               const SizedBox(height: 12),
               Text(message, style: TextStyle(color: theme.colorScheme.error)),
@@ -885,14 +1030,12 @@ class _ServerDashboardState extends State<ServerDashboard> {
 
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(20),
+        padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Browser access', style: theme.textTheme.titleMedium),
-            const SizedBox(height: 12),
             _InfoRow(
-              label: 'Wi-Fi IP address',
+              label: 'Wi-Fi',
               value: address ?? 'Connect to Wi-Fi',
             ),
             const SizedBox(height: 8),
@@ -901,10 +1044,7 @@ class _ServerDashboardState extends State<ServerDashboard> {
             Row(
               children: [
                 Expanded(
-                  child: _InfoRow(
-                    label: 'Access URL',
-                    value: url ?? 'Unavailable',
-                  ),
+                  child: _InfoRow(label: 'URL', value: url ?? 'Unavailable'),
                 ),
                 if (url != null)
                   IconButton(
@@ -917,47 +1057,66 @@ class _ServerDashboardState extends State<ServerDashboard> {
                   ),
               ],
             ),
+            const Divider(height: 20),
+            Row(
+              children: [
+                  Icon(
+                    Icons.lock_outline,
+                    size: 18,
+                    color: theme.colorScheme.primary,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    'Authentication required',
+                    style: theme.textTheme.bodyMedium,
+                  ),
+              ],
+            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildQrCard(BuildContext context) {
-    final url = _status.url;
+  Widget _buildAutoStartCard(BuildContext context) {
+    final theme = Theme.of(context);
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          children: [
-            Text(
-              'Open in a browser',
-              style: Theme.of(context).textTheme.titleMedium,
+      child: Column(
+        children: [
+          SwitchListTile(
+            key: const ValueKey('auto-start-switch'),
+            secondary: Icon(
+              Icons.restart_alt,
+              color: theme.colorScheme.primary,
             ),
-            const SizedBox(height: 12),
-            if (url == null)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 20),
-                child: Text('Connect to Wi-Fi to show the access QR code.'),
-              )
-            else ...[
-              QrImageView(
-                data: url,
-                size: 188,
-                backgroundColor: Colors.white,
-                semanticsLabel: 'QR code for $url',
+            title: const Text('Auto-start after reboot'),
+            subtitle: const Text(
+              'Android may restrict background startup; notifications must be allowed.',
+            ),
+            value: _autoStartSettings.enabled,
+            onChanged: _isAutoStartBusy ? null : _setAutoStartEnabled,
+          ),
+          if (_autoStartSettings.bootMessage case final message?) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Text(
+                  message,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.error,
+                  ),
               ),
-              const SizedBox(height: 8),
-              Text(
-                _status.isRunning
-                    ? 'Scan the code, then enter the server credentials.'
-                    : 'Start the server before opening this address.',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ],
+            ),
           ],
-        ),
+          if (!_autoStartSettings.notificationsEnabled)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                  onPressed: _openNotificationSettings,
+                  icon: const Icon(Icons.notifications_outlined),
+                  label: const Text('Notification settings'),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -974,8 +1133,8 @@ class _InfoRow extends StatelessWidget {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SizedBox(
-          width: 126,
+      SizedBox(
+        width: 74,
           child: Text(label, style: Theme.of(context).textTheme.bodyMedium),
         ),
         Expanded(

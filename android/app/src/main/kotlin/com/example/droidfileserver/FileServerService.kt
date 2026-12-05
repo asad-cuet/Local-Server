@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -28,7 +30,14 @@ class FileServerService : Service() {
     @Volatile
     private var activeServer: EmbeddedHttpServer? = null
 
+    @Volatile
+    private var waitingForWifi = false
+
+    @Volatile
+    private var startedAfterBoot = false
+
     private var serverThread: Thread? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -41,11 +50,17 @@ class FileServerService : Service() {
             return START_NOT_STICKY
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification("Starting server…"))
-        if (serverThread?.isAlive == true) return START_NOT_STICKY
+        val waitForWifi = intent?.getBooleanExtra(EXTRA_WAIT_FOR_WIFI, false) == true
+        startedAfterBoot = waitForWifi
+        startAsForeground("Starting server…")
+        if (serverThread?.isAlive == true || waitingForWifi) return START_NOT_STICKY
 
         val address = WifiAddress.get(this)
         if (address == null) {
+            if (waitForWifi) {
+                waitForWifi(startId)
+                return START_NOT_STICKY
+            }
             fail(
                 "Connect to a Wi-Fi network with a private IPv4 address, then try again.",
                 startId,
@@ -55,15 +70,14 @@ class FileServerService : Service() {
 
         stopping = false
         failureMessage = null
-        ServerRuntime.update("starting", address)
-        serverThread = Thread({ runServer(address, startId) }, "droidfile-http-server").apply {
-            isDaemon = true
-            start()
-        }
+        ServerPreferences.setBootStartMessage(this, null)
+        launchServer(address, startId)
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        waitingForWifi = false
+        unregisterWifiCallback()
         synchronized(serverLock) {
             stopping = true
             activeServer?.close()
@@ -82,6 +96,84 @@ class FileServerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun startAsForeground(message: String) {
+        val notification = buildNotification(message)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun waitForWifi(startId: Int) {
+        waitingForWifi = true
+        ServerRuntime.update("waitingForWifi")
+        val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.notify(NOTIFICATION_ID, buildNotification("Waiting for Wi-Fi"))
+
+        val connectivityManager =
+            getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                mainHandler.post { startWhenWifiIsAvailable(startId) }
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                networkCapabilities: android.net.NetworkCapabilities,
+            ) {
+                mainHandler.post { startWhenWifiIsAvailable(startId) }
+            }
+        }
+        try {
+            networkCallback = callback
+            connectivityManager.registerDefaultNetworkCallback(callback)
+            mainHandler.post { startWhenWifiIsAvailable(startId) }
+        } catch (error: RuntimeException) {
+            networkCallback = null
+            waitingForWifi = false
+            Log.e(TAG, "Unable to wait for Wi-Fi after reboot", error)
+            fail(
+                "Automatic startup is waiting for Wi-Fi. Open the app and start the server manually.",
+                startId,
+            )
+        }
+    }
+
+    private fun startWhenWifiIsAvailable(startId: Int) {
+        if (!waitingForWifi || stopping) return
+        val address = WifiAddress.get(this) ?: return
+        waitingForWifi = false
+        unregisterWifiCallback()
+        ServerPreferences.setBootStartMessage(this, null)
+        launchServer(address, startId)
+    }
+
+    private fun unregisterWifiCallback() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        try {
+            (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
+                .unregisterNetworkCallback(callback)
+        } catch (error: IllegalArgumentException) {
+            Log.w(TAG, "The Wi-Fi callback was already unregistered", error)
+        }
+    }
+
+    private fun launchServer(address: Inet4Address, startId: Int) {
+        stopping = false
+        failureMessage = null
+        ServerRuntime.update("starting", address)
+        serverThread = Thread({ runServer(address, startId) }, "droidfile-http-server").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun runServer(address: Inet4Address, startId: Int) {
         val server = EmbeddedHttpServer(this, address, SERVER_PORT)
         try {
@@ -97,6 +189,7 @@ class FileServerService : Service() {
                     NOTIFICATION_ID,
                     buildNotification("http://${address.hostAddress}:$SERVER_PORT"),
                 )
+                ServerPreferences.setBootStartMessage(this@FileServerService, null)
             }
             server.awaitTermination()
             if (!stopping) fail("The HTTP server stopped unexpectedly.", startId)
@@ -138,13 +231,19 @@ class FileServerService : Service() {
             failureMessage = message
             ServerRuntime.update("error", WifiAddress.get(this), message)
         }
+        if (startedAfterBoot && ServerPreferences.autoStartEnabled(this)) {
+            ServerPreferences.setBootStartMessage(
+                this,
+                "Automatic server startup failed. $message Open the app to start it manually.",
+            )
+        }
         mainHandler.post { stopSelfResult(startId) }
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
-                CHANNEL_ID,
+                SERVER_NOTIFICATION_CHANNEL_ID,
                 "DroidFile Server",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
@@ -174,7 +273,7 @@ class FileServerService : Service() {
         }
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
+            Notification.Builder(this, SERVER_NOTIFICATION_CHANNEL_ID)
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
@@ -191,10 +290,10 @@ class FileServerService : Service() {
             .build()
     }
 
-    private companion object {
+    companion object {
         const val TAG = "DroidFileService"
-        const val CHANNEL_ID = "droidfile_server"
         const val NOTIFICATION_ID = 8080
-        const val ACTION_STOP = "com.example.droidfileserver.action.STOP_SERVER"
+        internal const val ACTION_STOP = "com.example.droidfileserver.action.STOP_SERVER"
+        internal const val EXTRA_WAIT_FOR_WIFI = "wait_for_wifi"
     }
 }

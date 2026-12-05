@@ -233,7 +233,9 @@ internal class EmbeddedHttpServer(
             append("Content-Type: $contentType\r\n")
             append("Content-Length: ${body.size}\r\n")
             append("Connection: close\r\n")
-            append("Cache-Control: no-store\r\n")
+            if (extraHeaders.keys.none { it.equals("Cache-Control", ignoreCase = true) }) {
+                append("Cache-Control: no-store\r\n")
+            }
             append("X-Content-Type-Options: nosniff\r\n")
             extraHeaders.forEach { (name, value) -> append("$name: $value\r\n") }
             append("\r\n")
@@ -262,7 +264,9 @@ internal class EmbeddedHttpServer(
                 append("Content-Length: $contentLength\r\n")
             }
             append("Connection: close\r\n")
-            append("Cache-Control: no-store\r\n")
+            if (extraHeaders.keys.none { it.equals("Cache-Control", ignoreCase = true) }) {
+                append("Cache-Control: no-store\r\n")
+            }
             append("X-Content-Type-Options: nosniff\r\n")
             extraHeaders.forEach { (name, value) -> append("$name: $value\r\n") }
             append("\r\n")

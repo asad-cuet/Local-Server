@@ -33,7 +33,17 @@ type FilePage = {
   truncated?: boolean
 }
 
-type SortKey = 'name' | 'type' | 'size' | 'date'
+type SortOption =
+  | 'newest'
+  | 'oldest'
+  | 'name-asc'
+  | 'name-desc'
+  | 'largest'
+  | 'smallest'
+
+function isImageEntry(entry: FileEntry): boolean {
+  return !entry.isDirectory && entry.mimeType.toLowerCase().startsWith('image/')
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
@@ -71,7 +81,7 @@ function formatSize(bytes: number | null): string {
 }
 
 function formatDate(timestamp: number | null): string {
-  if (!timestamp) return '—'
+  if (timestamp === null) return '—'
   return new Intl.DateTimeFormat(undefined, {
     dateStyle: 'medium',
     timeStyle: 'short',
@@ -101,10 +111,10 @@ function App() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [view, setView] = useState<'list' | 'grid'>('list')
-  const [sortKey, setSortKey] = useState<SortKey>('name')
-  const [sortAscending, setSortAscending] = useState(true)
+  const [sortOption, setSortOption] = useState<SortOption>('newest')
   const [menuPath, setMenuPath] = useState<string | null>(null)
   const [detailsEntry, setDetailsEntry] = useState<FileEntry | null>(null)
+  const [previewEntry, setPreviewEntry] = useState<FileEntry | null>(null)
   const uploadInput = useRef<HTMLInputElement>(null)
   const refreshTimer = useRef<number | undefined>(undefined)
 
@@ -134,11 +144,13 @@ function App() {
           q: activeSearch,
           offset: 0,
           limit: 100,
+          sort: sortOption,
         })
       : queryUrl('/api/v1/files/list', {
           path: currentPath,
           offset: 0,
           limit: 100,
+          sort: sortOption,
         })
     request<FilePage>(url)
       .then((page) => {
@@ -160,12 +172,17 @@ function App() {
     return () => {
       active = false
     }
-  }, [storage?.accessible, currentPath, activeSearch])
+  }, [storage?.accessible, currentPath, activeSearch, sortOption])
 
   useEffect(() => {
     if (!storage?.accessible) return
     let active = true
-    request<FilePage>(queryUrl('/api/v1/files/list', { path: '', offset: 0, limit: 200 }))
+    request<FilePage>(queryUrl('/api/v1/files/list', {
+      path: '',
+      offset: 0,
+      limit: 200,
+      sort: sortOption,
+    }))
       .then((page) => {
         if (active) setRootFolders(page.items.filter((item) => item.isDirectory))
       })
@@ -175,20 +192,16 @@ function App() {
     return () => {
       active = false
     }
-  }, [storage?.accessible, rootRefresh])
+  }, [storage?.accessible, rootRefresh, sortOption])
 
-  const sortedItems = useMemo(() => {
-    return [...items].sort((a, b) => {
-      const direction = sortAscending ? 1 : -1
-      let comparison = 0
-      if (sortKey === 'size') comparison = (a.size ?? -1) - (b.size ?? -1)
-      else if (sortKey === 'date') comparison = (a.lastModified ?? 0) - (b.lastModified ?? 0)
-      else if (sortKey === 'type') comparison = a.mimeType.localeCompare(b.mimeType)
-      else comparison = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
-      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1
-      return comparison * direction
-    })
-  }, [items, sortAscending, sortKey])
+  const sortedItems = items
+  const previewItems = useMemo(
+    () => sortedItems.filter(isImageEntry),
+    [sortedItems],
+  )
+  const previewIndex = previewItems.findIndex(
+    (entry) => entry.path === previewEntry?.path,
+  )
 
   const pathParts = currentPath ? currentPath.split('/') : []
   const currentLabel = activeSearch
@@ -225,8 +238,18 @@ function App() {
     try {
       const offset = items.length
       const url = activeSearch
-        ? queryUrl('/api/v1/files/search', { q: activeSearch, offset, limit: 100 })
-        : queryUrl('/api/v1/files/list', { path: currentPath, offset, limit: 100 })
+        ? queryUrl('/api/v1/files/search', {
+            q: activeSearch,
+            offset,
+            limit: 100,
+            sort: sortOption,
+          })
+        : queryUrl('/api/v1/files/list', {
+            path: currentPath,
+            offset,
+            limit: 100,
+            sort: sortOption,
+          })
       const page = await request<FilePage>(url)
       setItems((current) => [...current, ...page.items])
       setHasMore(page.hasMore ?? offset + page.items.length < page.total)
@@ -242,8 +265,18 @@ function App() {
     setLoading(true)
     setError('')
     const url = activeSearch
-      ? queryUrl('/api/v1/files/search', { q: activeSearch, offset: 0, limit: 100 })
-      : queryUrl('/api/v1/files/list', { path: currentPath, offset: 0, limit: 100 })
+      ? queryUrl('/api/v1/files/search', {
+          q: activeSearch,
+          offset: 0,
+          limit: 100,
+          sort: sortOption,
+        })
+      : queryUrl('/api/v1/files/list', {
+          path: currentPath,
+          offset: 0,
+          limit: 100,
+          sort: sortOption,
+        })
     request<FilePage>(url)
       .then((page) => {
         setItems(page.items)
@@ -256,12 +289,12 @@ function App() {
       .finally(() => setLoading(false))
   }
 
-  function changeSort(key: SortKey) {
-    if (sortKey === key) setSortAscending((ascending) => !ascending)
-    else {
-      setSortKey(key)
-      setSortAscending(true)
-    }
+  function changeSort(option: SortOption) {
+    if (option === sortOption) return
+    setItems([])
+    setLoading(true)
+    setError('')
+    setSortOption(option)
   }
 
   async function createFolder() {
@@ -333,6 +366,12 @@ function App() {
 
   function downloadUrl(entry: FileEntry): string {
     return queryUrl('/api/v1/files/download', { path: entry.path })
+  }
+
+  function openEntry(entry: FileEntry) {
+    if (entry.isDirectory) navigate(entry.path)
+    else if (isImageEntry(entry)) setPreviewEntry(entry)
+    else setDetailsEntry(entry)
   }
 
   function renderMenu(entry: FileEntry) {
@@ -447,6 +486,19 @@ function App() {
                 <button className={view === 'list' ? 'active' : ''} onClick={() => setView('list')} title="List view">☷</button>
                 <button className={view === 'grid' ? 'active' : ''} onClick={() => setView('grid')} title="Grid view">▦</button>
               </div>
+              <select
+                className="sort-select"
+                aria-label="Sort order"
+                value={sortOption}
+                onChange={(event) => changeSort(event.currentTarget.value as SortOption)}
+              >
+                <option value="newest">Newest first</option>
+                <option value="oldest">Oldest first</option>
+                <option value="name-asc">Name A–Z</option>
+                <option value="name-desc">Name Z–A</option>
+                <option value="largest">Largest first</option>
+                <option value="smallest">Smallest first</option>
+              </select>
               {storage?.writable && (
                 <>
                   <button className="secondary-button" disabled={mutating} onClick={() => void createFolder()}>
@@ -502,16 +554,24 @@ function App() {
               {view === 'list' ? (
                 <>
                   <div className="table-head">
-                    <button className="name-col" onClick={() => changeSort('name')}>Name {sortKey === 'name' && <span>{sortAscending ? '↑' : '↓'}</span>}</button>
-                    <button className="type-col" onClick={() => changeSort('type')}>Type {sortKey === 'type' && <span>{sortAscending ? '↑' : '↓'}</span>}</button>
-                    <button className="size-col" onClick={() => changeSort('size')}>Size {sortKey === 'size' && <span>{sortAscending ? '↑' : '↓'}</span>}</button>
-                    <button className="date-col" onClick={() => changeSort('date')}>Modified {sortKey === 'date' && <span>{sortAscending ? '↑' : '↓'}</span>}</button>
+                    <button className="name-col" onClick={() => changeSort(sortOption === 'name-asc' ? 'name-desc' : 'name-asc')}>
+                      Name {sortOption === 'name-asc' ? <span>↑</span> : sortOption === 'name-desc' ? <span>↓</span> : null}
+                    </button>
+                    <span className="type-col">Type</span>
+                    <button className="size-col" onClick={() => changeSort(sortOption === 'largest' ? 'smallest' : 'largest')}>
+                      Size {sortOption === 'largest' ? <span>↓</span> : sortOption === 'smallest' ? <span>↑</span> : null}
+                    </button>
+                    <button className="date-col" onClick={() => changeSort(sortOption === 'newest' ? 'oldest' : 'newest')}>
+                      Modified {sortOption === 'newest' ? <span>↓</span> : sortOption === 'oldest' ? <span>↑</span> : null}
+                    </button>
                     <span className="actions-col" />
                   </div>
                   {sortedItems.map((entry) => (
-                    <div className="file-row" key={entry.path} onDoubleClick={() => entry.isDirectory ? navigate(entry.path) : setDetailsEntry(entry)}>
-                      <button className="file-name name-col" onClick={() => entry.isDirectory ? navigate(entry.path) : setDetailsEntry(entry)}>
-                        <FileIcon entry={entry} />
+                    <div className="file-row" key={entry.path} onDoubleClick={() => openEntry(entry)}>
+                      <button className="file-name name-col" onClick={() => openEntry(entry)}>
+                        {isImageEntry(entry)
+                          ? <FileThumbnail entry={entry} />
+                          : <FileIcon entry={entry} />}
                         <span className="file-title">{entry.name}</span>
                       </button>
                       <span className="type-col">{entry.isDirectory ? 'Folder' : entry.mimeType}</span>
@@ -531,8 +591,10 @@ function App() {
                 <div className="file-grid">
                   {sortedItems.map((entry) => (
                     <article className="file-card" key={entry.path}>
-                      <button className="card-open" onClick={() => entry.isDirectory ? navigate(entry.path) : setDetailsEntry(entry)}>
-                        <FileIcon entry={entry} large />
+                      <button className="card-open" onClick={() => openEntry(entry)}>
+                        {isImageEntry(entry)
+                          ? <FileThumbnail entry={entry} large />
+                          : <FileIcon entry={entry} large />}
                         <span className="file-title">{entry.name}</span>
                         <small>{entry.isDirectory ? 'Folder' : formatSize(entry.size)}</small>
                       </button>
@@ -581,6 +643,181 @@ function App() {
           </section>
         </div>
       )}
+      {previewEntry && previewIndex >= 0 && (
+        <ImagePreview
+          entry={previewEntry}
+          previous={previewIndex > 0 ? () => setPreviewEntry(previewItems[previewIndex - 1]) : undefined}
+          next={previewIndex < previewItems.length - 1 ? () => setPreviewEntry(previewItems[previewIndex + 1]) : undefined}
+          onClose={() => setPreviewEntry(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+function FileThumbnail({
+  entry,
+  large = false,
+}: {
+  entry: FileEntry
+  large?: boolean
+}) {
+  const containerRef = useRef<HTMLSpanElement>(null)
+  const [visible, setVisible] = useState(
+    () => typeof IntersectionObserver === 'undefined',
+  )
+  const [imageUrl, setImageUrl] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    if (visible) return
+    const container = containerRef.current
+    if (!container) return
+    const observer = new IntersectionObserver(
+      ([observation]) => {
+        if (observation.isIntersecting) {
+          setVisible(true)
+          observer.disconnect()
+        }
+      },
+      { rootMargin: '120px' },
+    )
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [visible])
+
+  useEffect(() => {
+    if (!visible) return
+    const controller = new AbortController()
+    let objectUrl: string | null = null
+    fetch(queryUrl('/api/v1/files/thumbnail', { path: entry.path, size: large ? 256 : 96 }), {
+      credentials: 'same-origin',
+      signal: controller.signal,
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error(`Thumbnail request failed (${response.status}).`)
+        return response.blob()
+      })
+      .then((blob) => {
+        if (!blob.type.startsWith('image/')) throw new Error('The server returned an invalid thumbnail.')
+        objectUrl = URL.createObjectURL(blob)
+        setImageUrl(objectUrl)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true)
+      })
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [entry.path, large, visible])
+
+  return (
+    <span ref={containerRef} className={`thumbnail-frame ${large ? 'large' : ''}`}>
+      {imageUrl
+        ? <img className="thumbnail-image" src={imageUrl} alt="" loading="lazy" decoding="async" />
+        : failed
+          ? <FileIcon entry={entry} large={large} />
+          : <span className="thumbnail-placeholder" aria-label="Loading image preview"><span className="spinner" /></span>}
+    </span>
+  )
+}
+
+function ImagePreview({
+  entry,
+  previous,
+  next,
+  onClose,
+}: {
+  entry: FileEntry
+  previous?: () => void
+  next?: () => void
+  onClose: () => void
+}) {
+  const [loadState, setLoadState] = useState<{
+    path: string
+    imageUrl?: string
+    failed: boolean
+    dimensions?: { width: number; height: number }
+  } | null>(null)
+  const currentLoad = loadState?.path === entry.path ? loadState : null
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let objectUrl: string | null = null
+    fetch(queryUrl('/api/v1/files/preview', { path: entry.path }), {
+      credentials: 'same-origin',
+      signal: controller.signal,
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error(`Image preview request failed (${response.status}).`)
+        return response.blob()
+      })
+      .then((blob) => {
+        if (!blob.type.startsWith('image/')) throw new Error('The server returned an invalid image.')
+        objectUrl = URL.createObjectURL(blob)
+        setLoadState({ path: entry.path, imageUrl: objectUrl, failed: false })
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setLoadState({ path: entry.path, failed: true })
+      })
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [entry.path])
+
+  useEffect(() => {
+    function handleKey(event: KeyboardEvent) {
+      if (event.key === 'Escape') onClose()
+      else if (event.key === 'ArrowLeft') previous?.()
+      else if (event.key === 'ArrowRight') next?.()
+    }
+    window.addEventListener('keydown', handleKey)
+    return () => window.removeEventListener('keydown', handleKey)
+  }, [next, onClose, previous])
+
+  return (
+    <div className="modal-backdrop preview-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onClose()
+    }}>
+      <section className="preview-dialog" role="dialog" aria-modal="true" aria-label={`Image preview: ${entry.name}`}>
+        <header className="preview-header">
+          <div className="preview-file-info">
+            <strong title={entry.name}>{entry.name}</strong>
+            <span>
+              {formatSize(entry.size)}
+              {currentLoad?.dimensions
+                ? ` · ${currentLoad.dimensions.width} × ${currentLoad.dimensions.height}`
+                : ''}
+            </span>
+          </div>
+          <div className="preview-controls">
+            <button className="preview-nav" onClick={previous} disabled={!previous} aria-label="Previous image">‹</button>
+            <button className="preview-nav" onClick={next} disabled={!next} aria-label="Next image">›</button>
+            <button className="close-button" onClick={onClose} aria-label="Close preview">×</button>
+          </div>
+        </header>
+        <div className="preview-image-area">
+          {currentLoad?.imageUrl
+            ? <img
+                src={currentLoad.imageUrl}
+                alt={entry.name}
+                onLoad={(event) => {
+                  const dimensions = {
+                    width: event.currentTarget.naturalWidth,
+                    height: event.currentTarget.naturalHeight,
+                  }
+                  setLoadState((current) => current?.path === entry.path
+                    ? { ...current, dimensions }
+                    : current)
+                }}
+              />
+            : currentLoad?.failed
+              ? <div className="preview-failure"><FileIcon entry={entry} large /><span>Preview unavailable</span></div>
+              : <div className="preview-loading"><span className="spinner" /> Loading image…</div>}
+        </div>
+      </section>
     </div>
   )
 }
