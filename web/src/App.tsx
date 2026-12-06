@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
 type FileEntry = {
@@ -40,6 +40,8 @@ type SortOption =
   | 'name-desc'
   | 'largest'
   | 'smallest'
+
+type WorkspacePage = 'files' | 'camera'
 
 function isImageEntry(entry: FileEntry): boolean {
   return !entry.isDirectory && entry.mimeType.toLowerCase().startsWith('image/')
@@ -111,6 +113,7 @@ function App() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [view, setView] = useState<'list' | 'grid'>('list')
+  const [activePage, setActivePage] = useState<WorkspacePage>('files')
   const [sortOption, setSortOption] = useState<SortOption>('newest')
   const [menuPath, setMenuPath] = useState<string | null>(null)
   const [detailsEntry, setDetailsEntry] = useState<FileEntry | null>(null)
@@ -215,6 +218,7 @@ function App() {
   }
 
   function navigate(path: string) {
+    setActivePage('files')
     setLoading(true)
     setError('')
     setActiveSearch('')
@@ -225,6 +229,7 @@ function App() {
 
   function submitSearch(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    setActivePage('files')
     setLoading(true)
     setError('')
     setCurrentPath('')
@@ -406,8 +411,14 @@ function App() {
           <span>DroidFile <small>SERVER</small></span>
         </a>
         <div className="sidebar-label">WORKSPACE</div>
-        <button className={`nav-item ${!activeSearch && !currentPath ? 'selected' : ''}`} onClick={() => navigate('')}>
+        <button className={`nav-item ${activePage === 'files' && !activeSearch && !currentPath ? 'selected' : ''}`} onClick={() => navigate('')}>
           <span className="nav-glyph">▣</span> All files
+        </button>
+        <button
+          className={`nav-item ${activePage === 'camera' ? 'selected' : ''}`}
+          onClick={() => setActivePage('camera')}
+        >
+          <span className="nav-glyph">◉</span><span className="nav-text">Live Camera</span>
         </button>
         <div className="sidebar-label folder-label">SHARED FOLDERS</div>
         <div className="sidebar-folders">
@@ -433,6 +444,10 @@ function App() {
       </aside>
 
       <main className="main-panel">
+        {activePage === 'camera' ? (
+          <LiveCamera />
+        ) : (
+          <>
         <header className="topbar">
           <form className="search-box" onSubmit={submitSearch}>
             <span aria-hidden="true">⌕</span>
@@ -618,6 +633,8 @@ function App() {
           )}
           {searchTruncated && <p className="truncated-note">Search stopped after scanning 20,000 items. Narrow the search by opening a folder.</p>}
         </section>
+          </>
+        )}
       </main>
 
       {detailsEntry && (
@@ -652,6 +669,360 @@ function App() {
         />
       )}
     </div>
+  )
+}
+
+type CameraStatus = {
+  available: boolean
+  armed: boolean
+  permissionGranted: boolean
+  appVisible: boolean
+  state: string
+  message: string | null
+}
+
+type CameraSessionResponse = {
+  sessionId: string
+  sdp: string
+  type: 'answer'
+}
+
+type CameraCandidatesResponse = {
+  candidates: RTCIceCandidateInit[]
+  next: number
+  complete: boolean
+}
+
+function LiveCamera() {
+  const [cameraStatus, setCameraStatus] = useState<CameraStatus | null>(null)
+  const [facing, setFacing] = useState<'front' | 'rear'>('rear')
+  const [quality, setQuality] = useState<'480p' | '720p' | '1080p'>('720p')
+  const [connectionStatus, setConnectionStatus] = useState('Idle')
+  const [error, setError] = useState('')
+  const [isStreamingActive, setIsStreamingActive] = useState(false)
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const peerRef = useRef<RTCPeerConnection | null>(null)
+  const mountedRef = useRef(false)
+  const sessionIdRef = useRef<string | null>(null)
+  const candidateOffsetRef = useRef(0)
+  const localCandidatesRef = useRef<RTCIceCandidateInit[]>([])
+  const localCandidateFlushRef = useRef<Promise<void>>(Promise.resolve())
+  const candidatePollRef = useRef<number | undefined>(undefined)
+  const retryTimerRef = useRef<number | undefined>(undefined)
+  const connectionDropTimerRef = useRef<number | undefined>(undefined)
+  const retryCountRef = useRef(0)
+  const startAttemptRef = useRef(0)
+  const startStreamRef = useRef<(retry?: boolean) => Promise<void>>(async () => {})
+
+  const refreshCameraStatus = useCallback(async () => {
+    try {
+      setCameraStatus(await request<CameraStatus>('/api/v1/camera/status'))
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }, [])
+
+  const sendLocalCandidates = useCallback((peer: RTCPeerConnection) => {
+    localCandidateFlushRef.current = localCandidateFlushRef.current.then(async () => {
+      while (peerRef.current === peer && sessionIdRef.current && localCandidatesRef.current.length) {
+        const batch = localCandidatesRef.current.splice(0, 16)
+        await request(`/api/v1/camera/session/${sessionIdRef.current}/candidates`, {
+          method: 'POST',
+          body: JSON.stringify({ candidates: batch }),
+        })
+      }
+    }).catch((cause: unknown) => {
+      if (peerRef.current === peer) setError(errorMessage(cause))
+    })
+  }, [])
+
+  const stopStream = useCallback(async (showErrors: boolean) => {
+    startAttemptRef.current += 1
+    window.clearTimeout(candidatePollRef.current)
+    window.clearTimeout(retryTimerRef.current)
+    window.clearTimeout(connectionDropTimerRef.current)
+    retryTimerRef.current = undefined
+    const peer = peerRef.current
+    const sessionId = sessionIdRef.current
+    peerRef.current = null
+    sessionIdRef.current = null
+    localCandidatesRef.current = []
+    if (peer) {
+      peer.ontrack = null
+      peer.onicecandidate = null
+      peer.onconnectionstatechange = null
+      peer.close()
+    }
+    if (videoRef.current) videoRef.current.srcObject = null
+    setIsStreamingActive(false)
+    if (sessionId) {
+      try {
+        await request(`/api/v1/camera/session/${sessionId}`, { method: 'DELETE' })
+      } catch (cause) {
+        if (showErrors) setError(errorMessage(cause))
+      }
+    }
+    setConnectionStatus('Idle')
+  }, [])
+
+  const scheduleReconnect = useCallback(() => {
+    if (retryTimerRef.current !== undefined) return
+    if (retryCountRef.current >= 3) {
+      setConnectionStatus('Reconnect failed')
+      setError('The camera connection could not be restored. Press Start to try again.')
+      return
+    }
+    const delay = 1000 * (2 ** retryCountRef.current)
+    retryCountRef.current += 1
+    setConnectionStatus('Reconnecting')
+    retryTimerRef.current = window.setTimeout(() => {
+      retryTimerRef.current = undefined
+      void startStreamRef.current(true)
+    }, delay)
+  }, [])
+
+  const startStream = useCallback(async (retry = false) => {
+    if (peerRef.current) return
+    const attempt = ++startAttemptRef.current
+    setError('')
+    setConnectionStatus(retry ? 'Reconnecting' : 'Starting')
+    setIsStreamingActive(true)
+    try {
+      const currentStatus = await request<CameraStatus>('/api/v1/camera/status')
+      setCameraStatus(currentStatus)
+      if (!mountedRef.current || startAttemptRef.current !== attempt) return
+      if (!currentStatus.armed || !currentStatus.permissionGranted || !currentStatus.appVisible) {
+        throw new Error(
+          currentStatus.message ||
+          'Open Live Camera in the Android app, grant camera permission, and keep it visible.',
+        )
+      }
+      const peer = new RTCPeerConnection({ iceServers: [] })
+      peerRef.current = peer
+      setIsStreamingActive(true)
+      peer.addTransceiver('video', { direction: 'recvonly' })
+      peer.ontrack = (event) => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = event.streams[0] ?? new MediaStream([event.track])
+        }
+      }
+      peer.onicecandidate = (event) => {
+        if (event.candidate) {
+          localCandidatesRef.current.push(event.candidate.toJSON())
+          if (sessionIdRef.current) sendLocalCandidates(peer)
+        }
+      }
+      peer.onconnectionstatechange = () => {
+        if (peerRef.current !== peer) return
+        if (peer.connectionState === 'connected') {
+          window.clearTimeout(connectionDropTimerRef.current)
+          connectionDropTimerRef.current = undefined
+          retryCountRef.current = 0
+          setConnectionStatus('Live')
+          setError('')
+        } else if (peer.connectionState === 'disconnected') {
+          setConnectionStatus('Reconnecting')
+          window.clearTimeout(connectionDropTimerRef.current)
+          connectionDropTimerRef.current = window.setTimeout(() => {
+            connectionDropTimerRef.current = undefined
+            if (peerRef.current === peer && peer.connectionState === 'disconnected') {
+              void stopStream(false).then(scheduleReconnect)
+            }
+          }, 3000)
+        } else if (peer.connectionState === 'failed') {
+          void stopStream(false).then(scheduleReconnect)
+        } else if (peer.connectionState === 'connecting') {
+          setConnectionStatus(retry ? 'Reconnecting' : 'Connecting')
+        }
+      }
+
+      const offer = await peer.createOffer()
+      await peer.setLocalDescription(offer)
+      if (!mountedRef.current || startAttemptRef.current !== attempt ||
+        peerRef.current !== peer
+      ) {
+        peer.close()
+        if (peerRef.current === peer) peerRef.current = null
+        return
+      }
+      const session = await request<CameraSessionResponse>('/api/v1/camera/session', {
+        method: 'POST',
+        body: JSON.stringify({
+          sdp: peer.localDescription?.sdp,
+          facing,
+          quality,
+        }),
+      })
+      if (!mountedRef.current || startAttemptRef.current !== attempt ||
+        peerRef.current !== peer
+      ) {
+        await request(`/api/v1/camera/session/${session.sessionId}`, { method: 'DELETE' })
+        return
+      }
+      sessionIdRef.current = session.sessionId
+      await peer.setRemoteDescription({ type: session.type, sdp: session.sdp })
+      sendLocalCandidates(peer)
+      setConnectionStatus(retry ? 'Reconnecting' : 'Connecting')
+
+      const pollCandidates = async () => {
+        if (peerRef.current !== peer || !sessionIdRef.current) return
+        try {
+          const candidates = await request<CameraCandidatesResponse>(
+            queryUrl(`/api/v1/camera/session/${session.sessionId}/candidates`, {
+              after: candidateOffsetRef.current,
+            }),
+          )
+          candidateOffsetRef.current = candidates.next
+          for (const candidate of candidates.candidates) {
+            await peer.addIceCandidate(candidate)
+          }
+          if (candidates.complete && peer.connectionState === 'failed') {
+            void stopStream(false).then(scheduleReconnect)
+            return
+          }
+          if (candidates.complete) return
+        } catch (cause) {
+          if (peerRef.current === peer) {
+            setError(errorMessage(cause))
+            void stopStream(false).then(scheduleReconnect)
+            return
+          }
+        }
+        if (peerRef.current === peer) {
+          candidatePollRef.current = window.setTimeout(() => void pollCandidates(), 350)
+        }
+      }
+      candidateOffsetRef.current = 0
+      void pollCandidates()
+    } catch (cause) {
+      if (startAttemptRef.current !== attempt) return
+      if (peerRef.current) await stopStream(false)
+      else setIsStreamingActive(false)
+      setConnectionStatus(retry ? 'Reconnect failed' : 'Unavailable')
+      setError(errorMessage(cause))
+      if (retry && retryCountRef.current < 3) scheduleReconnect()
+    }
+  }, [facing, quality, scheduleReconnect, sendLocalCandidates, stopStream])
+
+  useEffect(() => {
+    startStreamRef.current = startStream
+  }, [startStream])
+
+  useEffect(() => {
+    mountedRef.current = true
+    const initialRequest = window.setTimeout(() => void refreshCameraStatus(), 0)
+    const timer = window.setInterval(() => void refreshCameraStatus(), 1500)
+    return () => {
+      mountedRef.current = false
+      window.clearTimeout(initialRequest)
+      window.clearInterval(timer)
+      void stopStream(false)
+    }
+  }, [refreshCameraStatus, stopStream])
+
+  async function applySettings() {
+    if (!peerRef.current) return
+    const shouldRestart = true
+    await stopStream(true)
+    if (shouldRestart) await startStream()
+  }
+
+  async function toggleFullscreen() {
+    const video = videoRef.current
+    if (!video) return
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen()
+      else await video.requestFullscreen()
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+
+  const ready = Boolean(
+    cameraStatus?.available &&
+    cameraStatus.armed &&
+    cameraStatus.permissionGranted &&
+    cameraStatus.appVisible,
+  )
+
+  return (
+    <>
+      <header className="topbar camera-topbar">
+        <div className="camera-breadcrumb">Device tools <span>/</span> Live Camera</div>
+        <div className="topbar-meta">
+          <span className={`connection-dot ${connectionStatus === 'Live' ? 'online' : ''}`} />
+          <span>{connectionStatus}</span>
+        </div>
+      </header>
+      <section className="workspace camera-workspace">
+        <div className="page-heading camera-heading">
+          <div>
+            <div className="breadcrumbs">Authenticated peer-to-peer video</div>
+            <h1>Live Camera</h1>
+            <p className="item-count">
+              {cameraStatus?.message || 'Keep Live Camera enabled in the Android app while viewing this stream.'}
+            </p>
+          </div>
+          <div className="camera-controls">
+            <label>
+              Camera
+              <select value={facing} onChange={(event) => setFacing(event.currentTarget.value as 'front' | 'rear')}>
+                <option value="rear">Rear camera</option>
+                <option value="front">Front camera</option>
+              </select>
+            </label>
+            <label>
+              Quality
+              <select value={quality} onChange={(event) => setQuality(event.currentTarget.value as '480p' | '720p' | '1080p')}>
+                <option value="480p">480p</option>
+                <option value="720p">720p</option>
+                <option value="1080p">1080p</option>
+              </select>
+            </label>
+            {isStreamingActive && (
+              <button className="secondary-button" onClick={() => void applySettings()}>Apply settings</button>
+            )}
+          </div>
+        </div>
+        {!ready && (
+          <div className="camera-guidance" role="status">
+            <strong>Camera is not available yet</strong>
+            <span>
+              Open Calculator on the phone, enter <code>723427=</code>, choose <b>Enable Live Camera</b>,
+              grant camera permission, and keep the app in the foreground.
+            </span>
+          </div>
+        )}
+        {error && <div className="error-banner" role="alert">{error}</div>}
+        <div className="camera-player-card">
+          <div className={`camera-player ${connectionStatus === 'Live' ? 'camera-live' : ''}`}>
+            <video ref={videoRef} autoPlay muted playsInline />
+            {connectionStatus !== 'Live' && (
+              <div className="camera-placeholder">
+                <span className="camera-placeholder-icon">◉</span>
+                <strong>{connectionStatus === 'Idle' ? 'Stream is stopped' : connectionStatus}</strong>
+                <span>Video is sent directly over WebRTC; no recordings are created.</span>
+              </div>
+            )}
+            {connectionStatus === 'Live' && <span className="live-indicator"><i /> LIVE</span>}
+          </div>
+          <div className="camera-player-footer">
+            <span>{connectionStatus === 'Live' ? `Live · ${facing} · ${quality}` : 'No video is being transmitted'}</span>
+            <div>
+              <button className="secondary-button" disabled={connectionStatus !== 'Live'} onClick={() => void toggleFullscreen()}>
+                Full screen
+              </button>
+              {isStreamingActive
+                ? <button className="secondary-button camera-stop" onClick={() => void stopStream(true)}>Stop stream</button>
+                : <button className="primary-button" disabled={!ready} onClick={() => {
+                    retryCountRef.current = 0
+                    void startStream()
+                  }}>Start stream</button>}
+            </div>
+          </div>
+        </div>
+      </section>
+    </>
   )
 }
 

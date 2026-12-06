@@ -7,6 +7,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.core.content.ContextCompat
+import android.Manifest
+import android.content.pm.PackageManager
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.plugin.common.EventChannel
@@ -15,16 +18,29 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var statusObserver: ((ServerSnapshot) -> Unit)? = null
+    private var cameraStatusObserver: ((Map<String, Any?>) -> Unit)? = null
     private var storagePickerResult: MethodChannel.Result? = null
+    private var cameraPermissionResult: MethodChannel.Result? = null
+    private var cameraPermissionGrantedWaitingForResume = false
+    private lateinit var cameraStreamManager: CameraStreamManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        cameraStreamManager = CameraStreamManager(this)
+        CameraStreamRuntime.attach(cameraStreamManager)
         removeLegacyServerNotification()
     }
 
     override fun onResume() {
         super.onResume()
+        cameraStreamManager.setAppVisible(true)
+        if (cameraPermissionGrantedWaitingForResume) completeCameraPermissionEnable()
         ensureServerService()
+    }
+
+    override fun onPause() {
+        cameraStreamManager.setAppVisible(false)
+        super.onPause()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -111,6 +127,9 @@ class MainActivity : FlutterActivity() {
                         )
                     }
                 }
+                "getCameraStreamStatus" -> result.success(cameraStreamManager.snapshot())
+                "enableCameraStream" -> enableCameraStream(result)
+                "stopCameraStream" -> result.success(cameraStreamManager.disarm())
                 "getStorageRoot" -> result.success(StorageDocuments(this).rootStatus().toMap())
                 "chooseStorageRoot" -> chooseStorageRoot(result)
                 else -> result.notImplemented()
@@ -135,11 +154,42 @@ class MainActivity : FlutterActivity() {
                 statusObserver = null
             }
         })
+
+        EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            CAMERA_EVENT_CHANNEL,
+        ).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+                val observer: (Map<String, Any?>) -> Unit = { status ->
+                    mainHandler.post { events.success(status) }
+                }
+                cameraStatusObserver = observer
+                cameraStreamManager.addObserver(observer)
+                events.success(cameraStreamManager.snapshot())
+            }
+
+            override fun onCancel(arguments: Any?) {
+                cameraStatusObserver?.let(cameraStreamManager::removeObserver)
+                cameraStatusObserver = null
+            }
+        })
     }
 
     override fun onDestroy() {
         statusObserver?.let(ServerRuntime::removeObserver)
         statusObserver = null
+        cameraStatusObserver?.let(cameraStreamManager::removeObserver)
+        cameraStatusObserver = null
+        if (::cameraStreamManager.isInitialized) {
+            cameraStreamManager.close()
+            CameraStreamRuntime.detach(cameraStreamManager)
+        }
+        cameraPermissionResult?.error(
+            "CAMERA_PERMISSION_REQUEST_CLOSED",
+            "The activity closed before camera permission was resolved.",
+            null,
+        )
+        cameraPermissionResult = null
         storagePickerResult?.error(
             "STORAGE_PICKER_CLOSED",
             "The folder picker was closed before a folder was selected.",
@@ -174,11 +224,43 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    @Deprecated("Deprecated in Android")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_CAMERA_PERMISSION) return
+        val result = cameraPermissionResult ?: return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            cameraPermissionGrantedWaitingForResume = true
+            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                completeCameraPermissionEnable()
+            }
+        } else {
+            cameraPermissionResult = null
+            result.success(
+                cameraStreamManager.snapshot() + mapOf(
+                    "state" to "permissionDenied",
+                    "message" to if (
+                        shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
+                    ) {
+                        "Camera permission is required. Allow access to enable Live Camera."
+                    } else {
+                        "Camera permission was denied. Allow it in Android app settings to use Live Camera."
+                    },
+                ),
+            )
+        }
+    }
+
     private fun chooseStorageRoot(result: MethodChannel.Result) {
         if (storagePickerResult != null) {
             result.error("STORAGE_PICKER_ACTIVE", "The folder picker is already open.", null)
             return
         }
+
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
@@ -197,6 +279,52 @@ class MainActivity : FlutterActivity() {
                 error.localizedMessage ?: "Unable to open the Android folder picker.",
                 null,
             )
+        }
+    }
+
+    private fun enableCameraStream(result: MethodChannel.Result) {
+        if (cameraPermissionResult != null) {
+            result.error(
+                "CAMERA_PERMISSION_REQUEST_ACTIVE",
+                "A camera permission request is already active.",
+                null,
+            )
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                result.success(cameraStreamManager.arm())
+            } catch (error: CameraStreamException) {
+                result.error("CAMERA_ENABLE_FAILED", error.message, null)
+            }
+            return
+        }
+        cameraPermissionResult = result
+        try {
+            requestPermissions(
+                arrayOf(Manifest.permission.CAMERA),
+                REQUEST_CAMERA_PERMISSION,
+            )
+        } catch (error: RuntimeException) {
+            cameraPermissionResult = null
+            result.error(
+                "CAMERA_PERMISSION_REQUEST_FAILED",
+                error.localizedMessage ?: "Unable to request camera permission.",
+                null,
+            )
+        }
+    }
+
+    private fun completeCameraPermissionEnable() {
+        cameraPermissionGrantedWaitingForResume = false
+        val result = cameraPermissionResult ?: return
+        cameraPermissionResult = null
+        try {
+            result.success(cameraStreamManager.arm())
+        } catch (error: CameraStreamException) {
+            result.error("CAMERA_ENABLE_FAILED", error.message, null)
         }
     }
 
@@ -252,7 +380,9 @@ class MainActivity : FlutterActivity() {
         const val TAG = "DroidFileActivity"
         const val METHOD_CHANNEL = "com.example.droidfileserver/server"
         const val EVENT_CHANNEL = "com.example.droidfileserver/server_status"
+        const val CAMERA_EVENT_CHANNEL = "com.example.droidfileserver/camera_status"
         const val REQUEST_STORAGE_ROOT = 8208
+        const val REQUEST_CAMERA_PERMISSION = 8209
         const val LEGACY_SERVER_NOTIFICATION_ID = 8080
         const val LEGACY_SERVER_NOTIFICATION_CHANNEL = "droidfile_server"
     }

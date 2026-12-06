@@ -87,6 +87,30 @@ void main() {
     await control.close();
   });
 
+  testWidgets('Live Camera requires an explicit enable and can be disabled', (
+    WidgetTester tester,
+  ) async {
+    final control = _FakeServerControl();
+    await tester.pumpWidget(DroidFileServerApp(serverControl: control));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('calculator-expression')),
+      '723427000',
+    );
+    await _pressEquals(tester);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Enable Live Camera'), findsOneWidget);
+    await tester.tap(find.text('Enable Live Camera'));
+    await tester.pumpAndSettle();
+    expect(find.text('Ready for browser connection'), findsOneWidget);
+
+    await tester.tap(find.text('Disable Live Camera'));
+    await tester.pumpAndSettle();
+    expect(find.text('Not enabled'), findsOneWidget);
+    await control.close();
+  });
+
   testWidgets('storage status shows loading until native access is known', (
     WidgetTester tester,
   ) async {
@@ -164,15 +188,15 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Notification settings'), findsNothing);
-    expect(
-      find.textContaining('Android may block startup or stop the server'),
-      findsOneWidget,
-    );
     final autoStartSwitch = find.byKey(const ValueKey('auto-start-switch'));
     await tester.scrollUntilVisible(
       autoStartSwitch,
       240,
       scrollable: find.byType(Scrollable).first,
+    );
+    expect(
+      find.textContaining('Android may block startup or stop the server'),
+      findsOneWidget,
     );
     expect(tester.widget<SwitchListTile>(autoStartSwitch).value, isFalse);
     await tester.tap(autoStartSwitch);
@@ -238,13 +262,25 @@ String _resultText(WidgetTester tester) =>
 class _FakeServerControl implements ServerControl {
   final StreamController<ServerStatus> _updates =
       StreamController<ServerStatus>.broadcast();
+  final StreamController<CameraStreamStatus> _cameraUpdates =
+      StreamController<CameraStreamStatus>.broadcast();
 
   ServerStatus _current = const ServerStatus(status: 'stopped', port: 8080);
+  CameraStreamStatus _cameraStatus = const CameraStreamStatus(
+    state: 'idle',
+    available: false,
+    armed: false,
+    permissionGranted: false,
+    appVisible: false,
+  );
   bool _autoStartEnabled = false;
   Completer<StorageRoot>? storageRootCompleter;
 
   @override
   Stream<ServerStatus> get statusUpdates => _updates.stream;
+
+  @override
+  Stream<CameraStreamStatus> get cameraStatusUpdates => _cameraUpdates.stream;
 
   @override
   Future<ServerStatus> getServerStatus() async => _current;
@@ -292,5 +328,37 @@ class _FakeServerControl implements ServerControl {
     return getAutoStartSettings();
   }
 
-  Future<void> close() => _updates.close();
+  @override
+  Future<CameraStreamStatus> getCameraStreamStatus() async => _cameraStatus;
+
+  @override
+  Future<CameraStreamStatus> enableCameraStream() async {
+    _cameraStatus = const CameraStreamStatus(
+      state: 'ready',
+      available: true,
+      armed: true,
+      permissionGranted: true,
+      appVisible: true,
+    );
+    _cameraUpdates.add(_cameraStatus);
+    return _cameraStatus;
+  }
+
+  @override
+  Future<CameraStreamStatus> stopCameraStream() async {
+    _cameraStatus = const CameraStreamStatus(
+      state: 'idle',
+      available: true,
+      armed: false,
+      permissionGranted: true,
+      appVisible: true,
+    );
+    _cameraUpdates.add(_cameraStatus);
+    return _cameraStatus;
+  }
+
+  Future<void> close() async {
+    await _updates.close();
+    await _cameraUpdates.close();
+  }
 }

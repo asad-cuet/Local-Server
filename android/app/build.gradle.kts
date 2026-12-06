@@ -4,6 +4,13 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+dependencies {
+    val cameraXVersion = "1.4.2"
+    implementation("androidx.camera:camera-camera2:$cameraXVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
+    implementation("io.github.webrtc-sdk:android:125.6422.07")
+}
+
 val webProjectDir = rootProject.projectDir.parentFile.resolve("web")
 val webDistDir = webProjectDir.resolve("dist")
 val generatedAssetsDir = layout.buildDirectory.dir("generated/assets")

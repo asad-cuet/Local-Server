@@ -48,6 +48,18 @@ internal class FileApi(context: Context) {
             when {
                 path == "/api/v1/storage/status" && method == "GET" ->
                     sendJson(socket, 200, storage.rootStatus(), sendResponse)
+                path == "/api/v1/camera/status" && method == "GET" ->
+                    sendJson(socket, 200, cameraStatus(), sendResponse)
+                path == "/api/v1/camera/session" && method == "POST" ->
+                    startCameraSession(readJson(input, headers), socket, sendResponse)
+                path == "/api/v1/camera/session" && method == "DELETE" ->
+                    throw ApiRequestException(400, "A camera session ID is required.")
+                path.matches(CAMERA_CANDIDATES_PATH) && method == "GET" ->
+                    cameraCandidates(requestUri, path, socket, sendResponse)
+                path.matches(CAMERA_CANDIDATES_PATH) && method == "POST" ->
+                    addCameraCandidates(path, readJson(input, headers), socket, sendResponse)
+                path.matches(CAMERA_SESSION_PATH) && method == "DELETE" ->
+                    stopCameraSession(path, socket, sendResponse)
                 path == "/api/v1/files/list" && method == "GET" ->
                     list(requestUri, socket, sendResponse)
                 path == "/api/v1/files/info" && method == "GET" ->
@@ -82,6 +94,7 @@ internal class FileApi(context: Context) {
                 path.startsWith("/api/v1/") -> {
                     val allowed = when (path) {
                         "/api/v1/storage/status",
+                        "/api/v1/camera/status",
                         "/api/v1/files/list",
                         "/api/v1/files/info",
                         "/api/v1/files/search",
@@ -89,6 +102,7 @@ internal class FileApi(context: Context) {
                         "/api/v1/files/preview",
                         "/api/v1/files/thumbnail" -> "GET"
                         "/api/v1/files/delete" -> "DELETE"
+                        "/api/v1/camera/session" -> "POST, DELETE"
                         else -> "POST"
                     }
                     sendError(
@@ -102,6 +116,8 @@ internal class FileApi(context: Context) {
                 else -> sendError(socket, 404, "API endpoint not found.", sendResponse)
             }
         } catch (error: StorageAccessException) {
+            sendError(socket, error.statusCode, error.message, sendResponse)
+        } catch (error: CameraStreamException) {
             sendError(socket, error.statusCode, error.message, sendResponse)
         } catch (error: ApiRequestException) {
             sendError(socket, error.statusCode, error.message, sendResponse, error.extraHeaders)
@@ -126,6 +142,114 @@ internal class FileApi(context: Context) {
             sendError(socket, 500, "The storage operation could not be completed.", sendResponse)
         }
     }
+
+    private fun cameraStatus(): JSONObject {
+        val manager = CameraStreamRuntime.manager()
+        if (manager != null) return JSONObject(manager.snapshot())
+        return JSONObject()
+            .put("available", false)
+            .put("armed", false)
+            .put("permissionGranted", false)
+            .put("appVisible", false)
+            .put("state", "unavailable")
+            .put("message", "Open Live Camera in the Android app to enable camera streaming.")
+            .put("sessionId", JSONObject.NULL)
+            .put("facing", JSONObject.NULL)
+            .put("quality", JSONObject.NULL)
+    }
+
+    private fun startCameraSession(
+        request: JSONObject,
+        socket: Socket,
+        sendResponse: (
+            Socket,
+            Int,
+            String,
+            String,
+            ByteArray,
+            Map<String, String>,
+        ) -> Unit,
+    ) {
+        val manager = CameraStreamRuntime.manager()
+            ?: throw CameraStreamException(
+                503,
+                "Open Live Camera in the Android app and enable it before starting a stream.",
+            )
+        val offer = request.optString("sdp", "")
+        val facing = request.optString("facing", "")
+        val quality = request.optString("quality", "")
+        sendJson(socket, 201, manager.createSession(offer, facing, quality), sendResponse)
+    }
+
+    private fun cameraCandidates(
+        requestUri: Uri,
+        path: String,
+        socket: Socket,
+        sendResponse: (
+            Socket,
+            Int,
+            String,
+            String,
+            ByteArray,
+            Map<String, String>,
+        ) -> Unit,
+    ) {
+        val sessionId = cameraSessionId(path, CAMERA_CANDIDATES_PATH)
+        val after = requestUri.getQueryParameter("after")?.toIntOrNull() ?: 0
+        val manager = CameraStreamRuntime.manager()
+            ?: throw CameraStreamException(404, "Camera session not found.")
+        sendJson(socket, 200, manager.localCandidates(sessionId, after), sendResponse)
+    }
+
+    private fun addCameraCandidates(
+        path: String,
+        request: JSONObject,
+        socket: Socket,
+        sendResponse: (
+            Socket,
+            Int,
+            String,
+            String,
+            ByteArray,
+            Map<String, String>,
+        ) -> Unit,
+    ) {
+        val sessionId = cameraSessionId(path, CAMERA_CANDIDATES_PATH)
+        val candidates = request.optJSONArray("candidates")
+            ?: throw ApiRequestException(400, "An ICE candidate list is required.")
+        val manager = CameraStreamRuntime.manager()
+            ?: throw CameraStreamException(404, "Camera session not found.")
+        manager.addRemoteCandidates(sessionId, candidates)
+        sendJson(
+            socket,
+            200,
+            JSONObject().put("accepted", candidates.length()),
+            sendResponse,
+        )
+    }
+
+    private fun stopCameraSession(
+        path: String,
+        socket: Socket,
+        sendResponse: (
+            Socket,
+            Int,
+            String,
+            String,
+            ByteArray,
+            Map<String, String>,
+        ) -> Unit,
+    ) {
+        val sessionId = cameraSessionId(path, CAMERA_SESSION_PATH)
+        val manager = CameraStreamRuntime.manager()
+            ?: throw CameraStreamException(404, "Camera session not found.")
+        manager.stopSession(sessionId)
+        sendJson(socket, 200, JSONObject().put("stopped", true), sendResponse)
+    }
+
+    private fun cameraSessionId(path: String, pattern: Regex): String =
+        pattern.matchEntire(path)?.groupValues?.getOrNull(1)
+            ?: throw ApiRequestException(404, "Camera session not found.")
 
     private fun list(
         requestUri: Uri,
@@ -624,6 +748,7 @@ internal class FileApi(context: Context) {
         413 -> "Payload Too Large"
         415 -> "Unsupported Media Type"
         416 -> "Range Not Satisfiable"
+        503 -> "Service Unavailable"
         501 -> "Not Implemented"
         507 -> "Insufficient Storage"
         else -> "Internal Server Error"
@@ -645,8 +770,12 @@ internal class FileApi(context: Context) {
         const val DEFAULT_LIMIT = 100
         const val MAX_JSON_BODY_BYTES = 1024 * 1024
         const val BUFFER_SIZE = 64 * 1024
+        val CAMERA_CANDIDATES_PATH = Regex("/api/v1/camera/session/([A-Za-z0-9-]+)/candidates")
+        val CAMERA_SESSION_PATH = Regex("/api/v1/camera/session/([A-Za-z0-9-]+)")
         val MIME_TYPE = Regex("[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+")
         val ROUTES = setOf(
+            "/api/v1/camera/status",
+            "/api/v1/camera/session",
             "/api/v1/storage/status",
             "/api/v1/files/list",
             "/api/v1/files/info",

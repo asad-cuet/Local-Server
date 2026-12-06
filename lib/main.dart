@@ -685,6 +685,7 @@ class AutoStartSettings {
 
 abstract interface class ServerControl {
   Stream<ServerStatus> get statusUpdates;
+  Stream<CameraStreamStatus> get cameraStatusUpdates;
   Future<ServerStatus> getServerStatus();
   Future<ServerStatus> startServer();
   Future<ServerStatus> stopServer();
@@ -692,6 +693,39 @@ abstract interface class ServerControl {
   Future<StorageRoot> chooseStorageRoot();
   Future<AutoStartSettings> getAutoStartSettings();
   Future<AutoStartSettings> setAutoStartEnabled(bool enabled);
+  Future<CameraStreamStatus> getCameraStreamStatus();
+  Future<CameraStreamStatus> enableCameraStream();
+  Future<CameraStreamStatus> stopCameraStream();
+}
+
+class CameraStreamStatus {
+  const CameraStreamStatus({
+    required this.state,
+    required this.available,
+    required this.armed,
+    required this.permissionGranted,
+    required this.appVisible,
+    this.message,
+  });
+
+  factory CameraStreamStatus.fromMap(Map<Object?, Object?> map) =>
+      CameraStreamStatus(
+        state: map['state'] as String? ?? 'idle',
+        available: map['available'] as bool? ?? false,
+        armed: map['armed'] as bool? ?? false,
+        permissionGranted: map['permissionGranted'] as bool? ?? false,
+        appVisible: map['appVisible'] as bool? ?? false,
+        message: map['message'] as String?,
+      );
+
+  final String state;
+  final bool available;
+  final bool armed;
+  final bool permissionGranted;
+  final bool appVisible;
+  final String? message;
+
+  bool get isStreaming => state == 'streaming';
 }
 
 class MethodChannelServerControl implements ServerControl {
@@ -703,11 +737,20 @@ class MethodChannelServerControl implements ServerControl {
   static const _eventChannel = EventChannel(
     'com.example.droidfileserver/server_status',
   );
+  static const _cameraEventChannel = EventChannel(
+    'com.example.droidfileserver/camera_status',
+  );
 
   @override
   Stream<ServerStatus> get statusUpdates => _eventChannel
       .receiveBroadcastStream()
       .map((event) => ServerStatus.fromMap(event as Map<Object?, Object?>));
+
+  @override
+  Stream<CameraStreamStatus> get cameraStatusUpdates =>
+      _cameraEventChannel.receiveBroadcastStream().map(
+        (event) => CameraStreamStatus.fromMap(event as Map<Object?, Object?>),
+      );
 
   @override
   Future<ServerStatus> getServerStatus() => _invoke('getServerStatus');
@@ -782,6 +825,31 @@ class MethodChannelServerControl implements ServerControl {
     }
     return AutoStartSettings.fromMap(result);
   }
+
+  @override
+  Future<CameraStreamStatus> getCameraStreamStatus() =>
+      _invokeCamera('getCameraStreamStatus');
+
+  @override
+  Future<CameraStreamStatus> enableCameraStream() =>
+      _invokeCamera('enableCameraStream');
+
+  @override
+  Future<CameraStreamStatus> stopCameraStream() =>
+      _invokeCamera('stopCameraStream');
+
+  Future<CameraStreamStatus> _invokeCamera(String method) async {
+    final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
+      method,
+    );
+    if (result == null) {
+      throw PlatformException(
+        code: 'EMPTY_CAMERA_STATUS',
+        message: 'Android returned no camera status.',
+      );
+    }
+    return CameraStreamStatus.fromMap(result);
+  }
 }
 
 class ServerDashboard extends StatefulWidget {
@@ -805,11 +873,20 @@ class _ServerDashboardState extends State<ServerDashboard>
     enabled: false,
   );
   StreamSubscription<ServerStatus>? _statusSubscription;
+  StreamSubscription<CameraStreamStatus>? _cameraStatusSubscription;
   bool _isBusy = false;
   bool _isStorageBusy = false;
   bool _isStorageStatusLoading = true;
   bool _storageStatusUnavailable = false;
   bool _isAutoStartBusy = false;
+  bool _isCameraBusy = false;
+  CameraStreamStatus _cameraStatus = const CameraStreamStatus(
+    state: 'idle',
+    available: false,
+    armed: false,
+    permissionGranted: false,
+    appVisible: false,
+  );
 
   @override
   void initState() {
@@ -819,15 +896,21 @@ class _ServerDashboardState extends State<ServerDashboard>
       _setStatus,
       onError: _showChannelError,
     );
+    _cameraStatusSubscription = widget.serverControl.cameraStatusUpdates.listen(
+      _setCameraStatus,
+      onError: _showCameraChannelError,
+    );
     _refreshStatus();
     _refreshStorageRoot();
     _refreshAutoStartSettings();
+    _refreshCameraStatus();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _statusSubscription?.cancel();
+    _cameraStatusSubscription?.cancel();
     super.dispose();
   }
 
@@ -843,6 +926,32 @@ class _ServerDashboardState extends State<ServerDashboard>
       _showMessage(error.message ?? 'Unable to read server status.');
     } on Exception catch (error) {
       _showMessage('Unable to read server status: $error');
+    }
+  }
+
+  Future<void> _refreshCameraStatus() async {
+    try {
+      _setCameraStatus(await widget.serverControl.getCameraStreamStatus());
+    } on PlatformException catch (error) {
+      _showMessage(error.message ?? 'Unable to read camera status.');
+    } on Exception catch (error) {
+      _showMessage('Unable to read camera status: $error');
+    }
+  }
+
+  Future<void> _runCameraAction(
+    Future<CameraStreamStatus> Function() action,
+  ) async {
+    setState(() => _isCameraBusy = true);
+    try {
+      _setCameraStatus(await action());
+    } on PlatformException catch (error) {
+      _showMessage(error.message ?? 'The camera request failed.');
+      await _refreshCameraStatus();
+    } on Exception catch (error) {
+      _showMessage('The camera request failed: $error');
+    } finally {
+      if (mounted) setState(() => _isCameraBusy = false);
     }
   }
 
@@ -921,6 +1030,10 @@ class _ServerDashboardState extends State<ServerDashboard>
     if (mounted) setState(() => _status = status);
   }
 
+  void _setCameraStatus(CameraStreamStatus status) {
+    if (mounted) setState(() => _cameraStatus = status);
+  }
+
   void _setStorageRoot(StorageRoot storageRoot) {
     if (mounted) {
       setState(() {
@@ -932,6 +1045,10 @@ class _ServerDashboardState extends State<ServerDashboard>
 
   void _showChannelError(Object error) {
     _showMessage('Server status updates failed: $error');
+  }
+
+  void _showCameraChannelError(Object error) {
+    _showMessage('Camera status updates failed: $error');
   }
 
   void _showMessage(String message) {
@@ -969,6 +1086,8 @@ class _ServerDashboardState extends State<ServerDashboard>
             padding: const EdgeInsets.all(16),
             children: [
               _buildStatusCard(context),
+              const SizedBox(height: 12),
+              _buildCameraCard(context),
               const SizedBox(height: 12),
               _buildAccessCard(context),
               const SizedBox(height: 12),
@@ -1011,6 +1130,84 @@ class _ServerDashboardState extends State<ServerDashboard>
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCameraCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final isLive = _cameraStatus.isStreaming;
+    final isEnabled = _cameraStatus.armed;
+    final status = isLive
+        ? 'LIVE'
+        : isEnabled
+        ? 'Ready for browser connection'
+        : _cameraStatus.state == 'permissionDenied'
+        ? 'Permission denied'
+        : 'Not enabled';
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  isLive ? Icons.videocam : Icons.videocam_outlined,
+                  color: isLive ? Colors.redAccent : theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Live Camera', style: theme.textTheme.titleMedium),
+                      Text(
+                        status,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: isLive ? Colors.redAccent : null,
+                          fontWeight: isLive ? FontWeight.w700 : null,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (isLive)
+                  const Icon(Icons.circle, size: 10, color: Colors.redAccent),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              _cameraStatus.message ?? 'Enable this only when you are ready to stream. Video is sent directly to the authenticated browser and is not recorded. Keep this app visible.',
+              style: theme.textTheme.bodySmall,
+            ),
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerRight,
+              child: isEnabled
+                  ? OutlinedButton.icon(
+                      onPressed: _isCameraBusy
+                          ? null
+                          : () => _runCameraAction(
+                              widget.serverControl.stopCameraStream,
+                            ),
+                      icon: const Icon(Icons.stop),
+                      label: const Text('Disable Live Camera'),
+                    )
+                  : FilledButton.icon(
+                      onPressed: _isCameraBusy
+                          ? null
+                          : () => _runCameraAction(
+                              widget.serverControl.enableCameraStream,
+                            ),
+                      icon: const Icon(Icons.videocam),
+                      label: const Text('Enable Live Camera'),
+                    ),
+            ),
+          ],
         ),
       ),
     );

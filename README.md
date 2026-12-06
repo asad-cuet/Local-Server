@@ -47,6 +47,10 @@ downloads are streamed; downloads support single HTTP byte ranges.
 The authenticated API includes:
 
 - `GET /api/v1/storage/status`
+- `GET /api/v1/camera/status`
+- `POST /api/v1/camera/session` (WebRTC offer; returns the answer and session ID)
+- `GET` and `POST /api/v1/camera/session/{id}/candidates` (ICE exchange)
+- `DELETE /api/v1/camera/session/{id}` (stop and release the camera session)
 - `GET /api/v1/files/list?path=&offset=0&limit=100&sort=newest`
 - `GET /api/v1/files/info?path=`
 - `GET /api/v1/files/search?q=&sort=newest`
@@ -66,6 +70,41 @@ The `sort` value can be `newest`, `oldest`, `name-asc`, `name-desc`, `largest`,
 or `smallest`. Sorting is applied before pagination, keeps folders before files,
 and uses the original modification timestamps reported by the Android document
 provider.
+
+## Live Camera
+
+Live Camera is an explicit, authenticated, foreground-only video stream:
+
+1. Keep the Android app open and the file server running.
+2. In the app dashboard, tap **Enable Live Camera** and grant Android's camera
+   permission. The app shows a visible live status while a browser is connected.
+3. Open the authenticated server page on a computer on the same Wi-Fi and
+   choose **Live Camera**. Select the front or rear camera and a 480p, 720p, or
+   1080p target, then press **Start stream**.
+4. Press **Stop stream** in the browser or **Disable Live Camera** in the app
+   to release CameraX. Changing camera or quality takes effect with **Apply
+   settings**.
+
+CameraX `ImageAnalysis` frames are converted to WebRTC video frames. Offer,
+answer, and ICE candidate exchange use authenticated `/api/v1/camera` endpoints
+on port 8080; video itself travels directly over WebRTC, not as REST image
+requests. No audio is captured, no third-party streaming or relay service is
+used, and video is not stored. WebRTC uses local ICE candidates only, so the
+viewer and phone need a network that permits direct peer-to-peer UDP traffic.
+Requested resolutions fall back to a supported camera size when necessary.
+
+The Android camera permission is requested only after the user taps **Enable
+Live Camera**. Streaming can start only after that opt-in and an explicit
+browser **Start stream** action. Moving the Android app to the background
+stops the session and releases the camera; returning to the app requires
+enabling it again. The OS camera privacy indicator remains active while frames
+are captured.
+
+Background camera capture is intentionally unsupported. Android requires
+camera access from the foreground to be visible to the user; reliable capture
+after the app leaves the foreground would require a camera-type foreground
+service with the applicable foreground-service permissions and a persistent
+notification. This app does not add that service or notification.
 
 ## Run and test
 
