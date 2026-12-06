@@ -136,3 +136,5 @@ does not use broad `MANAGE_EXTERNAL_STORAGE` access.
 
 
 http://192.168.1.xxx:8080/
+
+https://drive.google.com/file/d/18ujthI-NAGyg26IzGlEi1V5glZbNRWTG/view?usp=sharing
