@@ -45,7 +45,7 @@ void main() {
 
     await tester.enterText(
       find.byKey(const ValueKey('calculator-expression')),
-      '723427',
+      '723427000',
     );
     await _pressEquals(tester);
 
@@ -96,7 +96,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const ValueKey('calculator-expression')),
-      '723427',
+      '723427000',
     );
     final equalsButton = find.byKey(const ValueKey('calculator-key-='));
     await tester.ensureVisible(equalsButton);
@@ -130,7 +130,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const ValueKey('calculator-expression')),
-      '723427',
+      '723427000',
     );
     await _pressEquals(tester);
     await tester.pumpAndSettle();
@@ -158,7 +158,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const ValueKey('calculator-expression')),
-      '723427',
+      '723427000',
     );
     await _pressEquals(tester);
     await tester.pumpAndSettle();
@@ -198,10 +198,10 @@ void main() {
 
     await tester.ensureVisible(find.byKey(const ValueKey('calculator-key-C')));
     await tester.tap(find.byKey(const ValueKey('calculator-key-C')));
-    await tester.enterText(expressionField, '0723427');
+    await tester.enterText(expressionField, '0723427000');
     await _pressEquals(tester);
     expect(find.text('DroidFile Server'), findsNothing);
-    expect(_resultText(tester), '723427');
+    expect(_resultText(tester), '723427000');
 
     await control.close();
   });

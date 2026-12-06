@@ -41,11 +41,11 @@ void main() {
 
   group('file-server shortcut matching', () {
     test('matches only the complete exact expression', () {
-      expect(CalculatorExpression.isFileServerShortcut('723427'), isTrue);
-      expect(CalculatorExpression.isFileServerShortcut('0723427'), isFalse);
+      expect(CalculatorExpression.isFileServerShortcut('723427000'), isTrue);
+      expect(CalculatorExpression.isFileServerShortcut('0723427000'), isFalse);
       expect(CalculatorExpression.isFileServerShortcut('723426'), isFalse);
-      expect(CalculatorExpression.isFileServerShortcut('723427+0'), isFalse);
-      expect(CalculatorExpression.isFileServerShortcut(' 723427'), isFalse);
+      expect(CalculatorExpression.isFileServerShortcut('723427000+0'), isFalse);
+      expect(CalculatorExpression.isFileServerShortcut(' 723427000'), isFalse);
     });
   });
 }

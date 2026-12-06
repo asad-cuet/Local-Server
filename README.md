@@ -16,8 +16,8 @@ and provides authenticated file APIs under `/api/v1`.
 
 Both routes require HTTP Basic Authentication:
 
-- Username: `local-server`
-- Password: `local404`
+- Username: `local-server@404`
+- Password: `local@#$500`
 
 The server compares credentials natively and does not include them in the web
 page or URL. Browser traffic uses local HTTP, which does not encrypt credentials
@@ -133,3 +133,6 @@ service. On launch it removes the legacy server notification and channel from
 older app versions. The server requires an active Wi-Fi connection with a
 private IPv4 address. File access is granted by the Android folder picker and
 does not use broad `MANAGE_EXTERNAL_STORAGE` access.
+
+
+http://192.168.1.xxx:8080/

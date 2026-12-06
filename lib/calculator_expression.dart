@@ -6,7 +6,7 @@ class CalculatorExpression {
   const CalculatorExpression._();
 
   static bool isFileServerShortcut(String expression) =>
-      expression == '723427';
+      expression == '723427000';
 
   static double evaluate(
     String expression, {

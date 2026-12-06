@@ -371,8 +371,8 @@ internal class EmbeddedHttpServer(
         const val TAG = "DroidFileHttp"
         const val MAX_HEADER_BYTES = 16 * 1024
         const val CLIENT_TIMEOUT_MILLIS = 5_000
-        const val USERNAME = "local-server"
-        const val PASSWORD = "local404"
+        const val USERNAME = "local-server@404"
+        const val PASSWORD = "local@#$500"
         const val HOME_PAGE = """
             <!doctype html>
             <html lang="en">
