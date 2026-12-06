@@ -12,9 +12,25 @@ void main() {
       await tester.pumpWidget(DroidFileServerApp(serverControl: control));
       await tester.pumpAndSettle();
 
-      expect(find.text('Scientific Calculator'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('calculator-expression')),
+        findsOneWidget,
+      );
       expect(find.text('DroidFile Server'), findsNothing);
       expect(control._current.status, 'stopped');
+      expect(
+        Theme.of(
+          tester.element(find.byKey(const ValueKey('calculator-expression'))),
+        ).brightness,
+        Brightness.dark,
+      );
+      expect(find.byTooltip('History'), findsOneWidget);
+      expect(find.byTooltip('Angle mode: DEG'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('calculator-scientific-keypad')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('calculator-keypad')), findsOneWidget);
 
       await control.close();
     },
@@ -180,8 +196,8 @@ void main() {
     expect(find.text('DroidFile Server'), findsNothing);
     expect(_resultText(tester), '723426');
 
-    await tester.ensureVisible(find.byKey(const ValueKey('calculator-key-AC')));
-    await tester.tap(find.byKey(const ValueKey('calculator-key-AC')));
+    await tester.ensureVisible(find.byKey(const ValueKey('calculator-key-C')));
+    await tester.tap(find.byKey(const ValueKey('calculator-key-C')));
     await tester.enterText(expressionField, '0723427');
     await _pressEquals(tester);
     expect(find.text('DroidFile Server'), findsNothing);

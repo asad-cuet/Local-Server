@@ -18,10 +18,19 @@ class DroidFileServerApp extends StatelessWidget {
   Widget build(BuildContext context) {
     final control = serverControl ?? const MethodChannelServerControl();
     return MaterialApp(
-      title: 'Scientific Calculator',
+      title: 'Calculator',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF4657A5)),
+        colorScheme:
+            ColorScheme.fromSeed(
+              seedColor: const Color(0xFFFF6D00),
+              brightness: Brightness.dark,
+            ).copyWith(
+              primary: const Color(0xFFFF6D00),
+              secondary: const Color(0xFFFF6D00),
+              surface: Colors.black,
+            ),
+        scaffoldBackgroundColor: Colors.black,
         useMaterial3: true,
       ),
       home: ScientificCalculatorScreen(serverControl: control),
@@ -41,47 +50,48 @@ class ScientificCalculatorScreen extends StatefulWidget {
 
 class _ScientificCalculatorScreenState
     extends State<ScientificCalculatorScreen> {
-  static const _keys = [
+  static const _scientificKeys = [
+    _CalculatorKey('(', '(', _CalculatorKeyAction.input),
+    _CalculatorKey(')', ')', _CalculatorKeyAction.input),
+    _CalculatorKey('!', '!', _CalculatorKeyAction.input),
+    _CalculatorKey('x²', '', _CalculatorKeyAction.square),
+    _CalculatorKey('^', '^', _CalculatorKeyAction.input),
+    _CalculatorKey('1/x', '', _CalculatorKeyAction.reciprocal),
+    _CalculatorKey('√', 'sqrt(', _CalculatorKeyAction.input),
     _CalculatorKey('sin', 'sin(', _CalculatorKeyAction.input),
     _CalculatorKey('cos', 'cos(', _CalculatorKeyAction.input),
     _CalculatorKey('tan', 'tan(', _CalculatorKeyAction.input),
-    _CalculatorKey('ln', 'ln(', _CalculatorKeyAction.input),
-    _CalculatorKey('log', 'log(', _CalculatorKeyAction.input),
     _CalculatorKey('asin', 'asin(', _CalculatorKeyAction.input),
     _CalculatorKey('acos', 'acos(', _CalculatorKeyAction.input),
     _CalculatorKey('atan', 'atan(', _CalculatorKeyAction.input),
-    _CalculatorKey('√', 'sqrt(', _CalculatorKeyAction.input),
-    _CalculatorKey('x²', '', _CalculatorKeyAction.square),
+    _CalculatorKey('ln', 'ln(', _CalculatorKeyAction.input),
+    _CalculatorKey('log', 'log(', _CalculatorKeyAction.input),
     _CalculatorKey('π', 'π', _CalculatorKeyAction.input),
     _CalculatorKey('e', 'e', _CalculatorKeyAction.input),
-    _CalculatorKey('!', '!', _CalculatorKeyAction.input),
-    _CalculatorKey('%', '%', _CalculatorKeyAction.input),
-    _CalculatorKey('÷', '÷', _CalculatorKeyAction.input),
-    _CalculatorKey('(', '(', _CalculatorKeyAction.input),
-    _CalculatorKey(')', ')', _CalculatorKeyAction.input),
-    _CalculatorKey('^', '^', _CalculatorKeyAction.input),
-    _CalculatorKey('1/x', '', _CalculatorKeyAction.reciprocal),
+    _CalculatorKey('EXP', 'e', _CalculatorKeyAction.input),
+  ];
+
+  static const _basicKeys = [
+    _CalculatorKey('C', '', _CalculatorKeyAction.clear),
     _CalculatorKey('×', '×', _CalculatorKeyAction.input),
+    _CalculatorKey('÷', '÷', _CalculatorKeyAction.input),
+    _CalculatorKey('DEL', '', _CalculatorKeyAction.delete),
     _CalculatorKey('7', '7', _CalculatorKeyAction.input, numeric: true),
     _CalculatorKey('8', '8', _CalculatorKeyAction.input, numeric: true),
     _CalculatorKey('9', '9', _CalculatorKeyAction.input, numeric: true),
-    _CalculatorKey('DEL', '', _CalculatorKeyAction.delete),
-    _CalculatorKey('AC', '', _CalculatorKeyAction.clear),
+    _CalculatorKey('−', '−', _CalculatorKeyAction.input),
     _CalculatorKey('4', '4', _CalculatorKeyAction.input, numeric: true),
     _CalculatorKey('5', '5', _CalculatorKeyAction.input, numeric: true),
     _CalculatorKey('6', '6', _CalculatorKeyAction.input, numeric: true),
-    _CalculatorKey('−', '−', _CalculatorKeyAction.input),
     _CalculatorKey('+', '+', _CalculatorKeyAction.input),
     _CalculatorKey('1', '1', _CalculatorKeyAction.input, numeric: true),
     _CalculatorKey('2', '2', _CalculatorKeyAction.input, numeric: true),
     _CalculatorKey('3', '3', _CalculatorKeyAction.input, numeric: true),
+    _CalculatorKey('%', '%', _CalculatorKeyAction.input),
+    _CalculatorKey('±', '', _CalculatorKeyAction.sign),
+    _CalculatorKey('0', '0', _CalculatorKeyAction.input, numeric: true),
     _CalculatorKey('.', '.', _CalculatorKeyAction.input, numeric: true),
     _CalculatorKey('=', '', _CalculatorKeyAction.evaluate),
-    _CalculatorKey('0', '0', _CalculatorKeyAction.input, numeric: true),
-    _CalculatorKey('EXP', 'e', _CalculatorKeyAction.input),
-    _CalculatorKey('±', '', _CalculatorKeyAction.sign),
-    _CalculatorKey('Ans', '', _CalculatorKeyAction.answer),
-    _CalculatorKey('⌫', '', _CalculatorKeyAction.delete),
   ];
 
   final _expressionController = TextEditingController();
@@ -275,115 +285,122 @@ class _ScientificCalculatorScreenState
     });
   }
 
+  void _toggleAngleMode() {
+    setState(() {
+      _angleMode = _angleMode == AngleMode.degrees
+          ? AngleMode.radians
+          : AngleMode.degrees;
+    });
+  }
+
+  Future<void> _showHistory() => showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: const Color(0xFF171717),
+    showDragHandle: true,
+    builder: (context) => SafeArea(
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('History', style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 8),
+              if (_history.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 24),
+                  child: Text('No calculations yet'),
+                )
+              else
+                for (final entry in _history)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      entry.expression,
+                      textAlign: TextAlign.right,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      entry.result,
+                      textAlign: TextAlign.right,
+                      style: Theme.of(context).textTheme.titleMedium
+                          ?.copyWith(color: const Color(0xFFFF6D00)),
+                    ),
+                    onTap: () {
+                      Navigator.of(context).pop();
+                      _restoreHistory(entry);
+                    },
+                  ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Scientific Calculator'),
-        centerTitle: false,
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: SegmentedButton<AngleMode>(
-              showSelectedIcon: false,
-              segments: const [
-                ButtonSegment(value: AngleMode.degrees, label: Text('DEG')),
-                ButtonSegment(value: AngleMode.radians, label: Text('RAD')),
-              ],
-              selected: {_angleMode},
-              onSelectionChanged: (selection) =>
-                  setState(() => _angleMode = selection.first),
-            ),
-          ),
-        ],
-      ),
       body: SafeArea(
-        top: false,
         child: Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 700),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(18, 18, 18, 20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          TextField(
-                            key: const ValueKey('calculator-expression'),
-                            controller: _expressionController,
-                            onChanged: _onExpressionChanged,
-                            keyboardType: const TextInputType.numberWithOptions(
-                              decimal: true,
-                              signed: true,
+            constraints: const BoxConstraints(maxWidth: 520),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final keyHeight = ((constraints.maxHeight - 52 - 72 - 52) / 8)
+                      .clamp(34.0, 62.0)
+                      .toDouble();
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(
+                        height: 56,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            _buildToolbarButton(
+                              tooltip: 'History',
+                              icon: Icons.history,
+                              onPressed: _showHistory,
                             ),
-                            textAlign: TextAlign.right,
-                            maxLines: 2,
-                            style: theme.textTheme.headlineSmall,
-                            decoration: const InputDecoration(
-                              border: InputBorder.none,
-                              hintText: 'Enter an expression',
-                              isDense: true,
+                            _buildToolbarButton(
+                              tooltip:
+                                  'Angle mode: ${_angleMode == AngleMode.degrees ? 'DEG' : 'RAD'}',
+                              icon: Icons.calculate_outlined,
+                              badge: _angleMode == AngleMode.degrees
+                                  ? 'DEG'
+                                  : 'RAD',
+                              onPressed: _toggleAngleMode,
                             ),
-                          ),
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: Text(
-                              _result.isEmpty ? ' ' : _result,
-                              key: const ValueKey('calculator-result'),
-                              textAlign: TextAlign.right,
-                              style: theme.textTheme.displaySmall?.copyWith(
-                                color: theme.colorScheme.primary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                          if (_history.isNotEmpty) ...[
-                            const Divider(),
-                            Text('History', style: theme.textTheme.labelLarge),
-                            const SizedBox(height: 4),
-                            for (final entry in _history.take(3))
-                              TextButton(
-                                onPressed: () => _restoreHistory(entry),
-                                style: TextButton.styleFrom(
-                                  alignment: Alignment.centerRight,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 4,
-                                    vertical: 3,
-                                  ),
-                                ),
-                                child: Text(
-                                  '${entry.expression} = ${entry.result}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
                           ],
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  GridView.builder(
-                    key: const ValueKey('calculator-keypad'),
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    itemCount: _keys.length,
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: 5,
-                          childAspectRatio: 1.35,
-                          crossAxisSpacing: 8,
-                          mainAxisSpacing: 8,
                         ),
-                    itemBuilder: (context, index) => _buildKey(_keys[index]),
-                  ),
-                ],
+                      ),
+                      Expanded(child: _buildDisplay(theme)),
+                      _buildKeyGrid(
+                        key: const ValueKey('calculator-scientific-keypad'),
+                        keys: _scientificKeys,
+                        columns: 6,
+                        keyHeight: keyHeight,
+                        spacing: 6,
+                        isScientific: true,
+                      ),
+                      const SizedBox(height: 8),
+                      _buildKeyGrid(
+                        key: const ValueKey('calculator-keypad'),
+                        keys: _basicKeys,
+                        columns: 4,
+                        keyHeight: keyHeight,
+                        spacing: 8,
+                        isScientific: false,
+                      ),
+                    ],
+                  );
+                },
               ),
             ),
           ),
@@ -392,33 +409,179 @@ class _ScientificCalculatorScreenState
     );
   }
 
-  Widget _buildKey(_CalculatorKey key) {
-    final theme = Theme.of(context);
-    final child = Text(
-      key.label,
-      style: TextStyle(
-        fontSize: key.label.length > 3 ? 14 : 18,
-        fontWeight: key.numeric ? FontWeight.w600 : FontWeight.w500,
-      ),
-    );
-    final button = key.action == _CalculatorKeyAction.evaluate
-        ? FilledButton(onPressed: () => _handleKey(key), child: child)
-        : key.action == _CalculatorKeyAction.clear
-        ? FilledButton.tonal(onPressed: () => _handleKey(key), child: child)
-        : OutlinedButton(
-            onPressed: () => _handleKey(key),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: key.numeric
-                  ? theme.colorScheme.onSurface
-                  : theme.colorScheme.primary,
-              side: BorderSide(color: theme.colorScheme.outlineVariant),
-              padding: EdgeInsets.zero,
+  Widget _buildDisplay(ThemeData theme) => SingleChildScrollView(
+    reverse: true,
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(4, 12, 4, 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.end,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            key: const ValueKey('calculator-expression'),
+            controller: _expressionController,
+            onChanged: _onExpressionChanged,
+            keyboardType: const TextInputType.numberWithOptions(
+              decimal: true,
+              signed: true,
             ),
-            child: child,
+            textAlign: TextAlign.right,
+            maxLines: 2,
+            style: theme.textTheme.headlineMedium?.copyWith(
+              color: const Color(0xFFD8D8D8),
+              fontWeight: FontWeight.w400,
+            ),
+            cursorColor: const Color(0xFFFF6D00),
+            decoration: const InputDecoration(
+              border: InputBorder.none,
+              isDense: true,
+            ),
+          ),
+          if (_result.isNotEmpty)
+            Text(
+              _result,
+              key: const ValueKey('calculator-result'),
+              textAlign: TextAlign.right,
+              style: theme.textTheme.displaySmall?.copyWith(
+                color: Colors.white,
+                fontWeight: FontWeight.w400,
+              ),
+            )
+          else
+            const SizedBox(
+              height: 1,
+              child: Text(
+                ' ',
+                key: ValueKey('calculator-result'),
+                textAlign: TextAlign.right,
+              ),
+            ),
+          if (_lastAnswer != null)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: () => _handleKey(
+                  const _CalculatorKey('', '', _CalculatorKeyAction.answer),
+                ),
+                style: TextButton.styleFrom(
+                  foregroundColor: const Color(0xFFBBBBBB),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(44, 36),
+                ),
+                child: const Text('Ans'),
+              ),
+            ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _buildToolbarButton({
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback onPressed,
+    String? badge,
+  }) => Tooltip(
+    message: tooltip,
+    child: Material(
+      color: const Color(0xFF1E1E1E),
+      shape: const CircleBorder(side: BorderSide(color: Color(0xFF383838))),
+      child: IconButton(
+        onPressed: onPressed,
+        constraints: const BoxConstraints.tightFor(width: 56, height: 56),
+        icon: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Icon(icon, color: const Color(0xFFE0E0E0), size: 25),
+            if (badge != null)
+              Positioned(
+                right: -12,
+                bottom: -7,
+                child: DecoratedBox(
+                  decoration: const BoxDecoration(
+                    color: Color(0xFF1E1E1E),
+                    borderRadius: BorderRadius.all(Radius.circular(4)),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                    child: Text(
+                      badge,
+                      style: const TextStyle(
+                        color: Color(0xFFFF6D00),
+                        fontSize: 8,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  Widget _buildKeyGrid({
+    required Key key,
+    required List<_CalculatorKey> keys,
+    required int columns,
+    required double keyHeight,
+    required double spacing,
+    required bool isScientific,
+  }) => LayoutBuilder(
+    builder: (context, constraints) {
+      final itemWidth =
+          (constraints.maxWidth - spacing * (columns - 1)) / columns;
+      return GridView.builder(
+        key: key,
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        itemCount: keys.length,
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: columns,
+          childAspectRatio: itemWidth / keyHeight,
+          crossAxisSpacing: spacing,
+          mainAxisSpacing: spacing,
+        ),
+        itemBuilder: (context, index) =>
+            _buildKey(keys[index], isScientific: isScientific),
+      );
+    },
+  );
+
+  Widget _buildKey(_CalculatorKey key, {required bool isScientific}) {
+    final isEquals = key.action == _CalculatorKeyAction.evaluate;
+    final foregroundColor = isEquals || !isScientific
+        ? Colors.white
+        : const Color(0xFFD0D0D0);
+    final child = key.label == 'DEL'
+        ? const Icon(Icons.backspace_outlined, size: 22)
+        : Text(
+            key.label,
+            style: TextStyle(
+              fontSize: isScientific
+                  ? (key.label.length > 3 ? 12 : 16)
+                  : (key.numeric ? 25 : 23),
+              fontWeight: key.numeric ? FontWeight.w500 : FontWeight.w400,
+            ),
           );
     return KeyedSubtree(
       key: ValueKey('calculator-key-${key.label}'),
-      child: button,
+      child: FilledButton(
+        onPressed: () => _handleKey(key),
+        style: FilledButton.styleFrom(
+          backgroundColor: isEquals
+              ? const Color(0xFFFF6D00)
+              : const Color(0xFF191919),
+          foregroundColor: foregroundColor,
+          padding: EdgeInsets.zero,
+          shape: const StadiumBorder(
+            side: BorderSide(color: Color(0xFF303030)),
+          ),
+        ),
+        child: child,
+      ),
     );
   }
 }
