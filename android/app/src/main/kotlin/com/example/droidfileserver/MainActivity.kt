@@ -22,6 +22,11 @@ class MainActivity : FlutterActivity() {
         removeLegacyServerNotification()
     }
 
+    override fun onResume() {
+        super.onResume()
+        ensureServerService()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
@@ -46,21 +51,21 @@ class MainActivity : FlutterActivity() {
                 }
                 "startServer" -> {
                     try {
-                        val address = WifiAddress.get(this)
-                        if (address == null) {
+                        if (!ServerPreferences.setServerEnabled(this, true)) {
                             result.error(
-                                "WIFI_UNAVAILABLE",
-                                "Connect to Wi-Fi before starting the server.",
+                                "SERVER_SETTING_SAVE_FAILED",
+                                "The server enabled setting could not be saved.",
                                 null,
                             )
-                        } else {
-                            ServerRuntime.update("starting", address)
-                            val intent = Intent(this, HttpServerService::class.java)
-                            if (startService(intent) == null) {
-                                throw IllegalStateException("Android did not start the server.")
-                            }
-                            result.success(ServerRuntime.snapshot(this).toMap())
+                            return@setMethodCallHandler
                         }
+                        ServerRuntime.update(
+                            if (WifiAddress.get(this) == null) "waitingForWifi" else "starting",
+                            WifiAddress.get(this),
+                            clearAddress = WifiAddress.get(this) == null,
+                        )
+                        startServerService()
+                        result.success(ServerRuntime.snapshot(this).toMap())
                     } catch (error: Exception) {
                         val message = if (
                             error is IllegalStateException || error is SecurityException
@@ -80,8 +85,23 @@ class MainActivity : FlutterActivity() {
                 }
                 "stopServer" -> {
                     try {
+                        if (!ServerPreferences.setServerEnabled(this, false)) {
+                            result.error(
+                                "SERVER_SETTING_SAVE_FAILED",
+                                "The server stop setting could not be saved.",
+                                null,
+                            )
+                            return@setMethodCallHandler
+                        }
+                        ServerRuntime.update("stopping", WifiAddress.get(this))
                         val stopped = stopService(Intent(this, HttpServerService::class.java))
-                        if (!stopped) ServerRuntime.update("stopped", WifiAddress.get(this))
+                        if (!stopped) {
+                            ServerRuntime.update(
+                                "stopped",
+                                WifiAddress.get(this),
+                                clearAddress = WifiAddress.get(this) == null,
+                            )
+                        }
                         result.success(ServerRuntime.snapshot(this).toMap())
                     } catch (error: Exception) {
                         result.error(
@@ -184,6 +204,30 @@ class MainActivity : FlutterActivity() {
         "enabled" to ServerPreferences.autoStartEnabled(this),
         "bootMessage" to ServerPreferences.bootStartMessage(this),
     )
+
+    private fun ensureServerService() {
+        if (!ServerPreferences.serverEnabled(this)) return
+        try {
+            startServerService()
+        } catch (error: Exception) {
+            val message = if (
+                error is IllegalStateException || error is SecurityException
+            ) {
+                "Android blocked notification-free background startup. The server will retry when the app is opened."
+            } else {
+                error.localizedMessage ?: "Unable to start the HTTP server."
+            }
+            Log.e(TAG, "Unable to ensure the HTTP server is available", error)
+            ServerRuntime.update("error", WifiAddress.get(this), message)
+        }
+    }
+
+    private fun startServerService() {
+        val intent = Intent(this, HttpServerService::class.java)
+        if (startService(intent) == null) {
+            throw IllegalStateException("Android did not start the HTTP server service.")
+        }
+    }
 
     private fun removeLegacyServerNotification() {
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager

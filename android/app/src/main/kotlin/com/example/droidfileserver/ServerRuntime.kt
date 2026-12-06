@@ -31,10 +31,11 @@ internal object ServerRuntime {
         status: String,
         address: Inet4Address? = null,
         errorMessage: String? = null,
+        clearAddress: Boolean = false,
     ) {
         val snapshot = ServerSnapshot(
             status = status,
-            address = address?.hostAddress ?: current.address,
+            address = address?.hostAddress ?: if (clearAddress) null else current.address,
             errorMessage = errorMessage,
         )
         current = snapshot

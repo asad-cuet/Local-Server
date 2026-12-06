@@ -8,10 +8,11 @@ import android.util.Log
 class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
-        if (!ServerPreferences.autoStartEnabled(context)) return
+        if (!ServerPreferences.autoStartEnabled(context) ||
+            !ServerPreferences.serverEnabled(context)
+        ) return
 
         val serviceIntent = Intent(context, HttpServerService::class.java)
-            .putExtra(HttpServerService.EXTRA_WAIT_FOR_WIFI, true)
         try {
             if (context.startService(serviceIntent) == null) {
                 recordStartFailure(context, IllegalStateException("startService returned null"))

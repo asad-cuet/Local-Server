@@ -3,21 +3,33 @@ package com.example.droidfileserver
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.Build
 import java.net.Inet4Address
 import java.net.InetAddress
 
 internal object WifiAddress {
-    fun get(context: Context): Inet4Address? {
+    fun activeWifiNetwork(context: Context): Network? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        val connectivityManager =
+            context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        return connectivityManager.allNetworks.firstOrNull { network ->
+            connectivityManager.getNetworkCapabilities(network)
+                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+    }
+
+    fun get(context: Context, network: Network? = null): Inet4Address? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val connectivityManager =
                 context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val network = connectivityManager.activeNetwork ?: return null
-            val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return null
+            val activeNetwork = network ?: connectivityManager.activeNetwork ?: return null
+            val capabilities =
+                connectivityManager.getNetworkCapabilities(activeNetwork) ?: return null
             if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return null
 
-            return connectivityManager.getLinkProperties(network)
+            return connectivityManager.getLinkProperties(activeNetwork)
                 ?.linkAddresses
                 ?.mapNotNull { it.address as? Inet4Address }
                 ?.firstOrNull(::isPrivateIpv4)

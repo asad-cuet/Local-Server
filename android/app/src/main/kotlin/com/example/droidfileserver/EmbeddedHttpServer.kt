@@ -41,18 +41,29 @@ internal class EmbeddedHttpServer(
 
     @Throws(IOException::class)
     fun start() {
-        serverSocket.reuseAddress = false
-        serverSocket.bind(InetSocketAddress(address, port), 16)
-        running = true
-        acceptThread = Thread(::acceptClients, "droidfile-http-accept").apply {
-            isDaemon = true
-            start()
+        try {
+            serverSocket.reuseAddress = true
+            serverSocket.bind(InetSocketAddress(address, port), 16)
+            running = true
+            acceptThread = Thread(::acceptClients, "droidfile-http-accept").apply {
+                isDaemon = true
+                start()
+            }
+        } catch (error: IOException) {
+            close()
+            throw error
+        } catch (error: RuntimeException) {
+            close()
+            throw error
         }
     }
 
     fun awaitTermination() {
         acceptThread?.join()
     }
+
+    fun isListenerAlive(): Boolean =
+        serverSocket.isBound && !serverSocket.isClosed && acceptThread?.isAlive == true
 
     fun close() {
         running = false
@@ -356,7 +367,7 @@ internal class EmbeddedHttpServer(
         }
     }
 
-    private companion object {
+    internal companion object {
         const val TAG = "DroidFileHttp"
         const val MAX_HEADER_BYTES = 16 * 1024
         const val CLIENT_TIMEOUT_MILLIS = 5_000

@@ -6,6 +6,17 @@ internal object ServerPreferences {
     private const val PREFERENCES = "droidfile_server"
     private const val AUTO_START_ENABLED = "auto_start_enabled"
     private const val BOOT_START_MESSAGE = "boot_start_message"
+    private const val SERVER_ENABLED = "server_enabled"
+
+    fun serverEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+            .getBoolean(SERVER_ENABLED, true)
+
+    fun setServerEnabled(context: Context, enabled: Boolean): Boolean =
+        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(SERVER_ENABLED, enabled)
+            .commit()
 
     fun autoStartEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
