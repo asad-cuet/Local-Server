@@ -1,8 +1,8 @@
 # DroidFile Server web client
 
-React + TypeScript browser-client scaffold. The current Android server
-milestone uses a browser-native HTTP Basic Authentication prompt; credentials
-are verified by the Kotlin server and are not embedded in this client bundle.
-The file manager is not implemented yet.
+React + TypeScript authenticated browser file manager. The Android server
+verifies HTTP Basic Authentication; credentials are not embedded in this
+client bundle. The explorer retries its health check after temporary network
+disconnections and refreshes the current file view when the server returns.
 
 Run `npm install` and `npm run dev` from this directory.

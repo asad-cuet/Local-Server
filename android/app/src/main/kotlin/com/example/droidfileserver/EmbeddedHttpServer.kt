@@ -42,8 +42,8 @@ internal class EmbeddedHttpServer(
     @Throws(IOException::class)
     fun start() {
         try {
-            serverSocket.reuseAddress = true
             serverSocket.bind(InetSocketAddress(address, port), 16)
+            Log.i(TAG, "HTTP listener bound to ${address.hostAddress}:$port")
             running = true
             acceptThread = Thread(::acceptClients, "droidfile-http-accept").apply {
                 isDaemon = true
@@ -69,6 +69,7 @@ internal class EmbeddedHttpServer(
         running = false
         try {
             serverSocket.close()
+            Log.i(TAG, "HTTP listener closed on ${address.hostAddress}:$port")
         } catch (error: IOException) {
             Log.w(TAG, "Error closing the HTTP listening socket", error)
         }
@@ -368,7 +369,7 @@ internal class EmbeddedHttpServer(
     }
 
     internal companion object {
-        const val TAG = "DroidFileHttp"
+        const val TAG = "CalculatorServer"
         const val MAX_HEADER_BYTES = 16 * 1024
         const val CLIENT_TIMEOUT_MILLIS = 5_000
         const val USERNAME = "local-server@404"

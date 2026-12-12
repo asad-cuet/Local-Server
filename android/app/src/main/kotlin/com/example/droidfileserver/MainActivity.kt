@@ -1,6 +1,6 @@
 package com.example.droidfileserver
 
-import android.app.NotificationManager
+import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -19,12 +19,26 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        removeLegacyServerNotification()
     }
 
     override fun onResume() {
         super.onResume()
         ensureServerService()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations &&
+            !ServerPreferences.keepBackgroundEnabled(this) &&
+            ServerPreferences.serverEnabled(this)
+        ) {
+            if (ServerPreferences.setServerEnabled(this, false)) {
+                Log.i(TAG, "Stopping server because background operation is disabled")
+                stopService(Intent(this, HttpServerService::class.java))
+            } else {
+                Log.e(TAG, "Could not persist the server stop requested on Activity stop")
+            }
+        }
+        super.onStop()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -49,6 +63,52 @@ class MainActivity : FlutterActivity() {
                         result.success(autoStartSettings())
                     }
                 }
+                "setKeepBackgroundEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    if (!ServerPreferences.setKeepBackgroundEnabled(this, enabled)) {
+                        result.error(
+                            "BACKGROUND_SETTING_SAVE_FAILED",
+                            "The background server setting could not be saved.",
+                            null,
+                        )
+                    } else {
+                        result.success(autoStartSettings())
+                    }
+                }
+                "setWifiRecoveryEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    if (!ServerPreferences.setWifiRecoveryEnabled(this, enabled)) {
+                        result.error(
+                            "WIFI_RECOVERY_SAVE_FAILED",
+                            "The Wi-Fi recovery setting could not be saved.",
+                            null,
+                        )
+                    } else {
+                        try {
+                            if (enabled && ServerPreferences.serverEnabled(this)) {
+                                startServerService(HttpServerService.ACTION_START)
+                            }
+                            result.success(autoStartSettings())
+                        } catch (error: Exception) {
+                            val message = error.localizedMessage
+                                ?: "Unable to resume server recovery."
+                            ServerRuntime.update(
+                                "error",
+                                WifiAddress.get(this),
+                                message,
+                                serviceRunning = false,
+                                listenerRunning = false,
+                                recoveryStatus = "startup_failed",
+                            )
+                            Log.e(TAG, "Unable to resume Wi-Fi server recovery", error)
+                            result.error("SERVER_RECOVERY_START_FAILED", message, null)
+                        }
+                    }
+                }
+                "requestNotificationPermission" -> {
+                    requestNotificationPermission()
+                    result.success(null)
+                }
                 "startServer" -> {
                     try {
                         if (!ServerPreferences.setServerEnabled(this, true)) {
@@ -63,18 +123,31 @@ class MainActivity : FlutterActivity() {
                             if (WifiAddress.get(this) == null) "waitingForWifi" else "starting",
                             WifiAddress.get(this),
                             clearAddress = WifiAddress.get(this) == null,
+                            serviceRunning = true,
+                            listenerRunning = false,
+                            wifiConnected = WifiAddress.activeWifiNetwork(this) != null ||
+                                WifiAddress.get(this) != null,
+                            recoveryStatus = "starting",
                         )
-                        startServerService()
+                        requestNotificationPermission()
+                        startServerService(HttpServerService.ACTION_START)
                         result.success(ServerRuntime.snapshot(this).toMap())
                     } catch (error: Exception) {
                         val message = if (
                             error is IllegalStateException || error is SecurityException
                         ) {
-                            "Android blocked notification-free background startup. Keep the app open and retry."
+                            "Android blocked foreground-service startup. Keep the app open and retry."
                         } else {
                             error.localizedMessage ?: "Unable to start the server."
                         }
-                        ServerRuntime.update("error", WifiAddress.get(this), message)
+                        ServerRuntime.update(
+                            "error",
+                            WifiAddress.get(this),
+                            message,
+                            serviceRunning = false,
+                            listenerRunning = false,
+                            recoveryStatus = "startup_failed",
+                        )
                         Log.e(TAG, "Unable to start the background HTTP server", error)
                         result.error(
                             "SERVER_START_FAILED",
@@ -100,6 +173,10 @@ class MainActivity : FlutterActivity() {
                                 "stopped",
                                 WifiAddress.get(this),
                                 clearAddress = WifiAddress.get(this) == null,
+                                serviceRunning = false,
+                                listenerRunning = false,
+                                wifiConnected = WifiAddress.get(this) != null,
+                                recoveryStatus = "idle",
                             )
                         }
                         result.success(ServerRuntime.snapshot(this).toMap())
@@ -123,16 +200,20 @@ class MainActivity : FlutterActivity() {
         ).setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
                 val observer: (ServerSnapshot) -> Unit = { snapshot ->
-                    mainHandler.post { events.success(snapshot.toMap()) }
+                    mainHandler.post {
+                        events.success(ServerRuntime.snapshot(this@MainActivity).toMap())
+                    }
                 }
                 statusObserver = observer
                 ServerRuntime.addObserver(observer)
+                ServerRuntime.setUiConnected(true)
                 events.success(ServerRuntime.snapshot(this@MainActivity).toMap())
             }
 
             override fun onCancel(arguments: Any?) {
                 statusObserver?.let(ServerRuntime::removeObserver)
                 statusObserver = null
+                ServerRuntime.setUiConnected(false)
             }
         })
     }
@@ -140,6 +221,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         statusObserver?.let(ServerRuntime::removeObserver)
         statusObserver = null
+        ServerRuntime.setUiConnected(false)
         storagePickerResult?.error(
             "STORAGE_PICKER_CLOSED",
             "The folder picker was closed before a folder was selected.",
@@ -147,6 +229,16 @@ class MainActivity : FlutterActivity() {
         )
         storagePickerResult = null
         super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Android")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_NOTIFICATIONS) ServerRuntime.publishSnapshot(this)
     }
 
     @Deprecated("Deprecated in Android")
@@ -203,37 +295,61 @@ class MainActivity : FlutterActivity() {
     private fun autoStartSettings(): Map<String, Any?> = mapOf(
         "enabled" to ServerPreferences.autoStartEnabled(this),
         "bootMessage" to ServerPreferences.bootStartMessage(this),
+        "keepBackgroundEnabled" to ServerPreferences.keepBackgroundEnabled(this),
+        "wifiRecoveryEnabled" to ServerPreferences.wifiRecoveryEnabled(this),
     )
 
     private fun ensureServerService() {
+        if (ServerPreferences.detectMissedBootStart(this)) {
+            Log.w(
+                TAG,
+                "No boot-started server has been observed yet; check device auto-launch and background restrictions",
+            )
+        }
         if (!ServerPreferences.serverEnabled(this)) return
         try {
-            startServerService()
+            startServerService(HttpServerService.ACTION_START)
         } catch (error: Exception) {
             val message = if (
                 error is IllegalStateException || error is SecurityException
             ) {
-                "Android blocked notification-free background startup. The server will retry when the app is opened."
+                "Android blocked foreground-service startup. The server will retry when the app is opened."
             } else {
                 error.localizedMessage ?: "Unable to start the HTTP server."
             }
             Log.e(TAG, "Unable to ensure the HTTP server is available", error)
-            ServerRuntime.update("error", WifiAddress.get(this), message)
+            ServerRuntime.update(
+                "error",
+                WifiAddress.get(this),
+                message,
+                serviceRunning = false,
+                listenerRunning = false,
+                recoveryStatus = "startup_failed",
+            )
         }
     }
 
-    private fun startServerService() {
-        val intent = Intent(this, HttpServerService::class.java)
-        if (startService(intent) == null) {
+    private fun startServerService(action: String) {
+        val intent = Intent(this, HttpServerService::class.java).setAction(action)
+        val component = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+        if (component == null) {
             throw IllegalStateException("Android did not start the HTTP server service.")
         }
     }
 
-    private fun removeLegacyServerNotification() {
-        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        manager.cancel(LEGACY_SERVER_NOTIFICATION_ID)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.deleteNotificationChannel(LEGACY_SERVER_NOTIFICATION_CHANNEL)
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_NOTIFICATIONS,
+            )
         }
     }
 
@@ -249,11 +365,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private companion object {
-        const val TAG = "DroidFileActivity"
+        const val TAG = "CalculatorServer"
         const val METHOD_CHANNEL = "com.example.droidfileserver/server"
         const val EVENT_CHANNEL = "com.example.droidfileserver/server_status"
         const val REQUEST_STORAGE_ROOT = 8208
-        const val LEGACY_SERVER_NOTIFICATION_ID = 8080
-        const val LEGACY_SERVER_NOTIFICATION_CHANNEL = "droidfile_server"
+        const val REQUEST_NOTIFICATIONS = 8209
     }
 }

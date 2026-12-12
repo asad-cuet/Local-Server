@@ -134,7 +134,12 @@ void main() {
     );
     await _pressEquals(tester);
     await tester.pumpAndSettle();
-    expect(find.text('Stopped'), findsOneWidget);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('server-status-label')))
+          .data,
+      'Stopped',
+    );
 
     control._current = const ServerStatus(
       status: 'running',
@@ -146,7 +151,12 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
 
-    expect(find.text('Running'), findsOneWidget);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('server-status-label')))
+          .data,
+      'Running',
+    );
     await control.close();
   });
 
@@ -164,21 +174,61 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Notification settings'), findsNothing);
-    expect(
-      find.textContaining('Android may block startup or stop the server'),
-      findsOneWidget,
-    );
     final autoStartSwitch = find.byKey(const ValueKey('auto-start-switch'));
     await tester.scrollUntilVisible(
       autoStartSwitch,
       240,
       scrollable: find.byType(Scrollable).first,
     );
+    await tester.ensureVisible(autoStartSwitch);
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('when Android permits foreground-service startup'),
+      findsOneWidget,
+    );
     expect(tester.widget<SwitchListTile>(autoStartSwitch).value, isFalse);
     await tester.tap(autoStartSwitch);
     await tester.pumpAndSettle();
     expect(control._autoStartEnabled, isTrue);
     expect(tester.widget<SwitchListTile>(autoStartSwitch).value, isTrue);
+
+    await control.close();
+  });
+
+  testWidgets('background and Wi-Fi recovery preferences are persisted', (
+    WidgetTester tester,
+  ) async {
+    final control = _FakeServerControl();
+    await tester.pumpWidget(DroidFileServerApp(serverControl: control));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('calculator-expression')),
+      '723427000',
+    );
+    await _pressEquals(tester);
+    await tester.pumpAndSettle();
+
+    final backgroundSwitch = find.byKey(
+      const ValueKey('keep-background-switch'),
+    );
+    final recoverySwitch = find.byKey(const ValueKey('wifi-recovery-switch'));
+    await tester.scrollUntilVisible(
+      backgroundSwitch,
+      240,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(backgroundSwitch);
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<SwitchListTile>(backgroundSwitch).value, isTrue);
+    expect(tester.widget<SwitchListTile>(recoverySwitch).value, isTrue);
+
+    await tester.tap(backgroundSwitch);
+    await tester.pumpAndSettle();
+    await tester.tap(recoverySwitch);
+    await tester.pumpAndSettle();
+    expect(control._keepBackgroundEnabled, isFalse);
+    expect(control._wifiRecoveryEnabled, isFalse);
 
     await control.close();
   });
@@ -241,6 +291,8 @@ class _FakeServerControl implements ServerControl {
 
   ServerStatus _current = const ServerStatus(status: 'stopped', port: 8080);
   bool _autoStartEnabled = false;
+  bool _keepBackgroundEnabled = true;
+  bool _wifiRecoveryEnabled = true;
   Completer<StorageRoot>? storageRootCompleter;
 
   @override
@@ -283,14 +335,32 @@ class _FakeServerControl implements ServerControl {
   );
 
   @override
-  Future<AutoStartSettings> getAutoStartSettings() async =>
-      AutoStartSettings(enabled: _autoStartEnabled);
+  Future<AutoStartSettings> getAutoStartSettings() async => AutoStartSettings(
+    enabled: _autoStartEnabled,
+    keepBackgroundEnabled: _keepBackgroundEnabled,
+    wifiRecoveryEnabled: _wifiRecoveryEnabled,
+  );
 
   @override
   Future<AutoStartSettings> setAutoStartEnabled(bool enabled) async {
     _autoStartEnabled = enabled;
     return getAutoStartSettings();
   }
+
+  @override
+  Future<AutoStartSettings> setKeepBackgroundEnabled(bool enabled) async {
+    _keepBackgroundEnabled = enabled;
+    return getAutoStartSettings();
+  }
+
+  @override
+  Future<AutoStartSettings> setWifiRecoveryEnabled(bool enabled) async {
+    _wifiRecoveryEnabled = enabled;
+    return getAutoStartSettings();
+  }
+
+  @override
+  Future<void> requestNotificationPermission() async {}
 
   Future<void> close() => _updates.close();
 }

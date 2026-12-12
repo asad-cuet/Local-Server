@@ -624,14 +624,31 @@ class ServerStatus {
     required this.port,
     this.ipAddress,
     this.errorMessage,
-  });
+    bool? serviceRunning,
+    bool? listenerRunning,
+    bool? wifiConnected,
+    this.recoveryStatus = 'idle',
+    this.uiConnected = false,
+    this.notificationPermissionGranted = true,
+  }) : serviceRunning = serviceRunning ?? status != 'stopped',
+       listenerRunning = listenerRunning ?? status == 'running',
+       wifiConnected = wifiConnected ?? ipAddress != null;
 
   factory ServerStatus.fromMap(Map<Object?, Object?> map) {
+    final status = map['status'] as String? ?? 'stopped';
+    final ipAddress = map['ipAddress'] as String?;
     return ServerStatus(
-      status: map['status'] as String? ?? 'stopped',
-      ipAddress: map['ipAddress'] as String?,
+      status: status,
+      ipAddress: ipAddress,
       port: map['port'] as int? ?? 8080,
       errorMessage: map['errorMessage'] as String?,
+      serviceRunning: map['serviceRunning'] as bool? ?? status != 'stopped',
+      listenerRunning: map['listenerRunning'] as bool? ?? status == 'running',
+      wifiConnected: map['wifiConnected'] as bool? ?? ipAddress != null,
+      recoveryStatus: map['recoveryStatus'] as String? ?? 'idle',
+      uiConnected: map['uiConnected'] as bool? ?? false,
+      notificationPermissionGranted:
+          map['notificationPermissionGranted'] as bool? ?? true,
     );
   }
 
@@ -639,10 +656,16 @@ class ServerStatus {
   final String? ipAddress;
   final int port;
   final String? errorMessage;
+  final bool serviceRunning;
+  final bool listenerRunning;
+  final bool wifiConnected;
+  final String recoveryStatus;
+  final bool uiConnected;
+  final bool notificationPermissionGranted;
 
   String? get url => ipAddress == null ? null : 'http://$ipAddress:$port';
 
-  bool get isRunning => status == 'running';
+  bool get isRunning => status == 'running' && listenerRunning;
   bool get isStarting => status == 'starting';
   bool get isWaitingForWifi => status == 'waitingForWifi';
 }
@@ -671,16 +694,25 @@ class StorageRoot {
 }
 
 class AutoStartSettings {
-  const AutoStartSettings({required this.enabled, this.bootMessage});
+  const AutoStartSettings({
+    required this.enabled,
+    this.bootMessage,
+    this.keepBackgroundEnabled = true,
+    this.wifiRecoveryEnabled = true,
+  });
 
   factory AutoStartSettings.fromMap(Map<Object?, Object?> map) =>
       AutoStartSettings(
         enabled: map['enabled'] as bool? ?? false,
         bootMessage: map['bootMessage'] as String?,
+        keepBackgroundEnabled: map['keepBackgroundEnabled'] as bool? ?? true,
+        wifiRecoveryEnabled: map['wifiRecoveryEnabled'] as bool? ?? true,
       );
 
   final bool enabled;
   final String? bootMessage;
+  final bool keepBackgroundEnabled;
+  final bool wifiRecoveryEnabled;
 }
 
 abstract interface class ServerControl {
@@ -692,6 +724,9 @@ abstract interface class ServerControl {
   Future<StorageRoot> chooseStorageRoot();
   Future<AutoStartSettings> getAutoStartSettings();
   Future<AutoStartSettings> setAutoStartEnabled(bool enabled);
+  Future<AutoStartSettings> setKeepBackgroundEnabled(bool enabled);
+  Future<AutoStartSettings> setWifiRecoveryEnabled(bool enabled);
+  Future<void> requestNotificationPermission();
 }
 
 class MethodChannelServerControl implements ServerControl {
@@ -731,14 +766,33 @@ class MethodChannelServerControl implements ServerControl {
 
   @override
   Future<AutoStartSettings> setAutoStartEnabled(bool enabled) async {
+    return _setAutoStartPreference('setAutoStartEnabled', enabled);
+  }
+
+  @override
+  Future<AutoStartSettings> setKeepBackgroundEnabled(bool enabled) =>
+      _setAutoStartPreference('setKeepBackgroundEnabled', enabled);
+
+  @override
+  Future<AutoStartSettings> setWifiRecoveryEnabled(bool enabled) =>
+      _setAutoStartPreference('setWifiRecoveryEnabled', enabled);
+
+  @override
+  Future<void> requestNotificationPermission() =>
+      _methodChannel.invokeMethod<void>('requestNotificationPermission');
+
+  Future<AutoStartSettings> _setAutoStartPreference(
+    String method,
+    bool enabled,
+  ) async {
     final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
-      'setAutoStartEnabled',
+      method,
       {'enabled': enabled},
     );
     if (result == null) {
       throw PlatformException(
-        code: 'EMPTY_AUTO_START_SETTINGS',
-        message: 'Android returned no automatic startup settings.',
+        code: 'EMPTY_SERVER_SETTINGS',
+        message: 'Android returned no server settings.',
       );
     }
     return AutoStartSettings.fromMap(result);
@@ -887,6 +941,34 @@ class _ServerDashboardState extends State<ServerDashboard>
     }
   }
 
+  Future<void> _setKeepBackgroundEnabled(bool enabled) async {
+    await _updateServerSettings(
+      () => widget.serverControl.setKeepBackgroundEnabled(enabled),
+    );
+  }
+
+  Future<void> _setWifiRecoveryEnabled(bool enabled) async {
+    await _updateServerSettings(
+      () => widget.serverControl.setWifiRecoveryEnabled(enabled),
+    );
+  }
+
+  Future<void> _updateServerSettings(
+    Future<AutoStartSettings> Function() update,
+  ) async {
+    setState(() => _isAutoStartBusy = true);
+    try {
+      final settings = await update();
+      if (mounted) setState(() => _autoStartSettings = settings);
+    } on PlatformException catch (error) {
+      _showMessage(error.message ?? 'Unable to update server settings.');
+    } on Exception catch (error) {
+      _showMessage('Unable to update server settings: $error');
+    } finally {
+      if (mounted) setState(() => _isAutoStartBusy = false);
+    }
+  }
+
   Future<void> _chooseStorageRoot() async {
     setState(() => _isStorageBusy = true);
     try {
@@ -917,6 +999,19 @@ class _ServerDashboardState extends State<ServerDashboard>
     }
   }
 
+  Future<void> _requestNotificationPermission() async {
+    try {
+      await widget.serverControl.requestNotificationPermission();
+      await _refreshStatus();
+    } on PlatformException catch (error) {
+      _showMessage(
+        error.message ?? 'Unable to request notification permission.',
+      );
+    } on Exception catch (error) {
+      _showMessage('Unable to request notification permission: $error');
+    }
+  }
+
   void _setStatus(ServerStatus status) {
     if (mounted) setState(() => _status = status);
   }
@@ -943,8 +1038,11 @@ class _ServerDashboardState extends State<ServerDashboard>
 
   @override
   Widget build(BuildContext context) {
-    final isStopped = _status.status == 'stopped';
-    final canStart = isStopped || _status.status == 'error';
+    final canStart =
+        !_status.isRunning &&
+        !_status.isStarting &&
+        _status.status != 'stopping';
+    final canStop = _status.serviceRunning || _status.status != 'stopped';
 
     return Scaffold(
       appBar: AppBar(
@@ -995,7 +1093,7 @@ class _ServerDashboardState extends State<ServerDashboard>
                     style: OutlinedButton.styleFrom(
                       minimumSize: const Size(156, 48),
                     ),
-                    onPressed: !_isBusy && !isStopped
+                    onPressed: !_isBusy && canStop
                         ? () => _runAction(widget.serverControl.stopServer)
                         : null,
                     icon: const Icon(Icons.stop),
@@ -1105,6 +1203,7 @@ class _ServerDashboardState extends State<ServerDashboard>
       'starting' => 'Starting',
       'stopping' => 'Stopping',
       'waitingForWifi' => 'Waiting for Wi-Fi',
+      'waitingForRecovery' => 'Waiting for recovery',
       'error' => 'Error',
       _ => 'Stopped',
     };
@@ -1127,7 +1226,11 @@ class _ServerDashboardState extends State<ServerDashboard>
                   size: 18,
                 ),
                 const SizedBox(width: 8),
-                Text(statusLabel, style: theme.textTheme.titleLarge),
+                Text(
+                  statusLabel,
+                  key: const ValueKey('server-status-label'),
+                  style: theme.textTheme.titleLarge,
+                ),
                 const Spacer(),
                 if (isStarting || _isBusy)
                   const SizedBox(
@@ -1147,6 +1250,32 @@ class _ServerDashboardState extends State<ServerDashboard>
                 style: theme.textTheme.bodySmall,
               ),
             ],
+            if (_status.status == 'waitingForRecovery') ...[
+              const SizedBox(height: 8),
+              const Text(
+                'Wi-Fi is connected. Start the server or enable automatic Wi-Fi recovery.',
+              ),
+            ],
+            const SizedBox(height: 8),
+            _InfoRow(
+              label: 'Service',
+              value: _status.serviceRunning ? 'Active' : 'Inactive',
+            ),
+            const SizedBox(height: 4),
+            _InfoRow(
+              label: 'Listener',
+              value: _status.listenerRunning ? 'Healthy' : 'Unavailable',
+            ),
+            const SizedBox(height: 4),
+            _InfoRow(
+              label: 'Recovery',
+              value: _recoveryLabel(_status.recoveryStatus),
+            ),
+            const SizedBox(height: 4),
+            _InfoRow(
+              label: 'Dashboard',
+              value: _status.uiConnected ? 'Connected' : 'Disconnected',
+            ),
             if (_status.errorMessage case final message?) ...[
               const SizedBox(height: 12),
               Text(message, style: TextStyle(color: theme.colorScheme.error)),
@@ -1168,7 +1297,12 @@ class _ServerDashboardState extends State<ServerDashboard>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _InfoRow(label: 'Wi-Fi', value: address ?? 'Connect to Wi-Fi'),
+            _InfoRow(
+              label: 'Wi-Fi',
+              value: _status.wifiConnected ? 'Connected' : 'Disconnected',
+            ),
+            const SizedBox(height: 8),
+            _InfoRow(label: 'LAN IP', value: address ?? 'Unavailable'),
             const SizedBox(height: 8),
             _InfoRow(label: 'Port', value: '${_status.port}'),
             const SizedBox(height: 8),
@@ -1215,6 +1349,19 @@ class _ServerDashboardState extends State<ServerDashboard>
       child: Column(
         children: [
           SwitchListTile(
+            key: const ValueKey('keep-background-switch'),
+            secondary: Icon(
+              Icons.cloud_done_outlined,
+              color: theme.colorScheme.primary,
+            ),
+            title: const Text('Keep File Server running in the background'),
+            subtitle: const Text(
+              'Keep the foreground service active when Calculator is closed. Disable to stop it when Calculator leaves the foreground.',
+            ),
+            value: _autoStartSettings.keepBackgroundEnabled,
+            onChanged: _isAutoStartBusy ? null : _setKeepBackgroundEnabled,
+          ),
+          SwitchListTile(
             key: const ValueKey('auto-start-switch'),
             secondary: Icon(
               Icons.restart_alt,
@@ -1222,11 +1369,37 @@ class _ServerDashboardState extends State<ServerDashboard>
             ),
             title: const Text('Auto-start after reboot'),
             subtitle: const Text(
-              'Best effort only. Android may block startup or stop the server in the background.',
+              'Restore the enabled server after reboot when Android permits foreground-service startup.',
             ),
             value: _autoStartSettings.enabled,
             onChanged: _isAutoStartBusy ? null : _setAutoStartEnabled,
           ),
+          SwitchListTile(
+            key: const ValueKey('wifi-recovery-switch'),
+            secondary: Icon(Icons.wifi_find, color: theme.colorScheme.primary),
+            title: const Text('Recover after Wi-Fi reconnects'),
+            subtitle: const Text(
+              'Recheck the listener and current LAN address when Wi-Fi reconnects.',
+            ),
+            value: _autoStartSettings.wifiRecoveryEnabled,
+            onChanged: _isAutoStartBusy ? null : _setWifiRecoveryEnabled,
+          ),
+          if (!_status.notificationPermissionGranted)
+            ListTile(
+              key: const ValueKey('notification-permission-tile'),
+              leading: Icon(
+                Icons.notifications_off_outlined,
+                color: theme.colorScheme.error,
+              ),
+              title: const Text('Notifications are disabled'),
+              subtitle: const Text(
+                'Android still requires a foreground-service notification. Allow notifications to see it in the notification drawer.',
+              ),
+              trailing: TextButton(
+                onPressed: _requestNotificationPermission,
+                child: const Text('Allow'),
+              ),
+            ),
           if (_autoStartSettings.bootMessage case final message?) ...[
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -1242,6 +1415,20 @@ class _ServerDashboardState extends State<ServerDashboard>
       ),
     );
   }
+
+  String _recoveryLabel(String value) => switch (value) {
+    'healthy' => 'Healthy',
+    'retrying' => 'Retrying',
+    'retry_limit_reached' => 'Retry limit reached',
+    'waiting_for_wifi' => 'Waiting for Wi-Fi',
+    'wifi_recovery_disabled' => 'Wi-Fi recovery disabled',
+    'starting' => 'Starting',
+    'startup_failed' => 'Startup failed',
+    'stop_failed' => 'Stop failed',
+    'network_monitor_failed' => 'Network monitor unavailable',
+    'stopping' => 'Stopping',
+    _ => 'Idle',
+  };
 }
 
 class _InfoRow extends StatelessWidget {

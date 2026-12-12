@@ -1,11 +1,17 @@
 package com.example.droidfileserver
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -30,50 +36,229 @@ class HttpServerService : Service() {
     @Volatile
     private var trackedWifiNetwork: Network? = null
 
+    @Volatile
+    private var retryCount = 0
+
     private var activeAddress: Inet4Address? = null
     private var reusingHealthyListener = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastWifiAddress: String? = null
-    private var retryCount = 0
+    private var wifiWasAvailable = false
+    private var manualRecoveryRequired = false
     private var retryRunnable: Runnable? = null
+    private var healthCheckScheduled = false
+    private var foregroundStarted = false
 
     override fun onCreate() {
         super.onCreate()
+        Log.i(TAG, "Service created (pid=${android.os.Process.myPid()})")
+        ServerRuntime.update(
+            "starting",
+            serviceRunning = true,
+            listenerRunning = false,
+            recoveryStatus = "starting",
+        )
         registerWifiCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!ServerPreferences.serverEnabled(this)) {
+        val bootStart = intent?.action == ACTION_BOOT_START
+        Log.i(
+            TAG,
+            "Service start requested: action=${intent?.action} startId=$startId flags=$flags boot=$bootStart",
+        )
+        try {
+            if (!foregroundStarted) {
+                promoteToForeground()
+                foregroundStarted = true
+                Log.i(TAG, "Foreground notification started successfully")
+            }
+            if (bootStart) ServerPreferences.recordBootStart(this)
+        } catch (error: Exception) {
+            Log.e(TAG, "Foreground-service startup failed: ${error.javaClass.simpleName}", error)
+            val message = if (
+                error is IllegalStateException || error is SecurityException
+            ) {
+                "Android blocked foreground server startup. Open Calculator and start the server while the app is visible."
+            } else {
+                error.localizedMessage ?: "Unable to start the foreground server."
+            }
+            if (bootStart) ServerPreferences.setBootStartMessage(this, message)
+            ServerRuntime.update(
+                "error",
+                errorMessage = message,
+                serviceRunning = false,
+                listenerRunning = false,
+                recoveryStatus = "startup_failed",
+            )
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
+
+        if (intent?.action == ACTION_STOP) {
+            if (!ServerPreferences.setServerEnabled(this, false)) {
+                ServerRuntime.update(
+                    "error",
+                    errorMessage = "The server stop setting could not be saved.",
+                    serviceRunning = true,
+                    recoveryStatus = "stop_failed",
+                )
+                return START_STICKY
+            }
+            Log.i(TAG, "Server stop requested from the foreground notification")
+            ServerRuntime.update(
+                "stopping",
+                serviceRunning = true,
+                listenerRunning = false,
+                recoveryStatus = "stopping",
+            )
+            stopServer()
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
+
+        if (!ServerPreferences.serverEnabled(this)) {
+            Log.i(TAG, "Not starting listener because serverEnabled=false")
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_START) manualRecoveryRequired = false
+        Log.i(TAG, "Reconciling HTTP listener after service start (boot=$bootStart)")
         scheduleReconcile(resetRetries = true)
-        return START_NOT_STICKY
+        scheduleHealthCheck()
+        return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val keepBackground = ServerPreferences.keepBackgroundEnabled(this)
+        Log.i(TAG, "Calculator task removed (keepBackground=$keepBackground)")
+        if (!keepBackground) {
+            Log.i(TAG, "Stopping server because background operation is disabled")
+            if (ServerPreferences.setServerEnabled(this, false)) {
+                ServerRuntime.update(
+                    "stopping",
+                    serviceRunning = true,
+                    listenerRunning = false,
+                    recoveryStatus = "stopping",
+                )
+                stopSelf()
+            } else {
+                Log.e(TAG, "Could not persist the server stop requested by task removal")
+            }
+        } else {
+            Log.i(TAG, "Keeping the foreground server running after task removal")
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        Log.i(TAG, "Service destroying")
         stopping = true
         retryRunnable?.let(mainHandler::removeCallbacks)
         retryRunnable = null
+        mainHandler.removeCallbacksAndMessages(null)
         unregisterWifiCallback()
         recoveryExecutor.shutdownNow()
-        synchronized(this) {
-            closeActiveServer()
+        stopServer()
+        if (foregroundStarted) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            foregroundStarted = false
         }
+        val wifiAddress = WifiAddress.get(this)
         ServerRuntime.update(
             "stopped",
-            WifiAddress.get(this),
-            clearAddress = WifiAddress.get(this) == null,
+            wifiAddress,
+            clearAddress = wifiAddress == null,
+            serviceRunning = false,
+            listenerRunning = false,
+            wifiConnected = wifiAddress != null,
+            recoveryStatus = "idle",
         )
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun promoteToForeground() {
+        createNotificationChannel()
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(
+            NotificationChannel(
+                NOTIFICATION_CHANNEL,
+                "File Server",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Shown while the local file server is running."
+                setShowBadge(false)
+            },
+        )
+    }
+
+    private fun buildNotification(): Notification {
+        val immutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_IMMUTABLE
+        } else {
+            0
+        }
+        val openApp = PendingIntent.getActivity(
+            this,
+            OPEN_APP_REQUEST,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or immutableFlag,
+        )
+        val stopService = PendingIntent.getService(
+            this,
+            STOP_SERVER_REQUEST,
+            Intent(this, HttpServerService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or immutableFlag,
+        )
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, NOTIFICATION_CHANNEL)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }.setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("File Server is running")
+            .setContentText("The local file server is available on port $SERVER_PORT.")
+            .setContentIntent(openApp)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(
+                Notification.Action.Builder(
+                    null,
+                    "Stop Server",
+                    stopService,
+                ).build(),
+            )
+            .build()
+    }
+
     private fun registerWifiCallback() {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                updateWifiNetwork(network, forceRetryReset = false)
+                updateWifiNetwork(network)
             }
 
             override fun onCapabilitiesChanged(
@@ -81,7 +266,7 @@ class HttpServerService : Service() {
                 networkCapabilities: NetworkCapabilities,
             ) {
                 if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                    updateWifiNetwork(network, forceRetryReset = false)
+                    updateWifiNetwork(network)
                 }
             }
 
@@ -92,14 +277,30 @@ class HttpServerService : Service() {
                 val address = WifiAddress.get(this@HttpServerService, network)?.hostAddress
                 val changed = address != lastWifiAddress
                 lastWifiAddress = address
-                updateWifiNetwork(network, forceRetryReset = changed)
+                trackedWifiNetwork = network
+                wifiWasAvailable = true
+                Log.i(TAG, "Wi-Fi link properties changed (addressChanged=$changed)")
+                handleNetworkChange(resetRetries = changed)
             }
 
             override fun onLost(network: Network) {
                 if (trackedWifiNetwork == network) {
+                    Log.i(TAG, "Tracked Wi-Fi network disconnected")
                     trackedWifiNetwork = null
                     lastWifiAddress = null
-                    handleNetworkChange(resetRetries = true)
+                    wifiWasAvailable = false
+                    if (manualRecoveryRequired) {
+                        ServerRuntime.update(
+                            "waitingForWifi",
+                            clearAddress = true,
+                            serviceRunning = true,
+                            listenerRunning = false,
+                            wifiConnected = false,
+                            recoveryStatus = "wifi_recovery_disabled",
+                        )
+                    } else {
+                        handleNetworkChange(resetRetries = true)
+                    }
                 }
             }
         }
@@ -115,23 +316,70 @@ class HttpServerService : Service() {
             trackedWifiNetwork = WifiAddress.activeWifiNetwork(this)
             lastWifiAddress = trackedWifiNetwork
                 ?.let { WifiAddress.get(this, it)?.hostAddress }
+            wifiWasAvailable = trackedWifiNetwork != null
+            Log.i(TAG, "Wi-Fi callback registered (available=$wifiWasAvailable)")
         } catch (error: RuntimeException) {
             Log.e(TAG, "Unable to monitor Wi-Fi network changes", error)
             ServerRuntime.update(
                 "error",
                 errorMessage = "Unable to monitor Wi-Fi changes: ${error.localizedMessage ?: "network callback registration failed"}",
-                clearAddress = true,
+                serviceRunning = true,
+                listenerRunning = activeServer?.isListenerAlive() == true,
+                recoveryStatus = "network_monitor_failed",
             )
         }
     }
 
-    private fun updateWifiNetwork(network: Network, forceRetryReset: Boolean) {
+    private fun updateWifiNetwork(network: Network) {
         val changedNetwork = trackedWifiNetwork != network
+        val wasAvailable = wifiWasAvailable
+        val previousAddress = lastWifiAddress
         trackedWifiNetwork = network
         val address = WifiAddress.get(this, network)?.hostAddress
-        val changedAddress = address != lastWifiAddress
+        val changedAddress = address != previousAddress
         lastWifiAddress = address
-        handleNetworkChange(resetRetries = forceRetryReset || changedNetwork || changedAddress)
+        wifiWasAvailable = true
+        Log.i(
+            TAG,
+            "Wi-Fi available (networkChanged=$changedNetwork, addressChanged=$changedAddress)",
+        )
+
+        if (!wasAvailable && !ServerPreferences.wifiRecoveryEnabled(this)) {
+            manualRecoveryRequired = true
+            ServerRuntime.update(
+                "waitingForRecovery",
+                address = WifiAddress.get(this, network),
+                clearAddress = address == null,
+                serviceRunning = true,
+                listenerRunning = activeServer?.isListenerAlive() == true,
+                wifiConnected = true,
+                recoveryStatus = "wifi_recovery_disabled",
+            )
+            try {
+                recoveryExecutor.execute {
+                    synchronized(this) {
+                        closeActiveServer()
+                        activeAddress = null
+                        reusingHealthyListener = false
+                        ServerRuntime.update(
+                            "waitingForRecovery",
+                            address = WifiAddress.get(this@HttpServerService, network),
+                            clearAddress = WifiAddress.get(this@HttpServerService, network) == null,
+                            serviceRunning = true,
+                            listenerRunning = false,
+                            wifiConnected = true,
+                            recoveryStatus = "wifi_recovery_disabled",
+                        )
+                    }
+                }
+            } catch (error: RuntimeException) {
+                if (!stopping) Log.e(TAG, "Unable to close listener after Wi-Fi reconnect", error)
+            }
+            return
+        }
+        handleNetworkChange(
+            resetRetries = changedNetwork || changedAddress || !wasAvailable,
+        )
     }
 
     private fun handleNetworkChange(resetRetries: Boolean) {
@@ -146,32 +394,52 @@ class HttpServerService : Service() {
     }
 
     private fun scheduleReconcile(resetRetries: Boolean = false) {
-        if (stopping || !ServerPreferences.serverEnabled(this)) return
+        if (stopping || manualRecoveryRequired || !ServerPreferences.serverEnabled(this)) return
         if (resetRetries) {
             retryCount = 0
             cancelRetry()
         }
         try {
-            recoveryExecutor.execute { reconcile() }
+            recoveryExecutor.execute { startServer() }
         } catch (error: RuntimeException) {
             if (!stopping) Log.e(TAG, "Unable to queue server recovery", error)
         }
     }
 
+    private fun scheduleHealthCheck() {
+        if (healthCheckScheduled) return
+        healthCheckScheduled = true
+        mainHandler.postDelayed(object : Runnable {
+            override fun run() {
+                if (stopping || !ServerPreferences.serverEnabled(this@HttpServerService)) {
+                    healthCheckScheduled = false
+                    return
+                }
+                if (retryCount < MAX_RETRIES && !manualRecoveryRequired) {
+                    scheduleReconcile()
+                }
+                mainHandler.postDelayed(this, HEALTH_CHECK_INTERVAL_MILLIS)
+            }
+        }, HEALTH_CHECK_INTERVAL_MILLIS)
+    }
+
     @Synchronized
-    private fun reconcile() {
+    private fun startServer() {
         if (stopping || !ServerPreferences.serverEnabled(this)) return
-        val network = trackedWifiNetwork
-        val address = if (network == null) {
-            WifiAddress.get(this)
-        } else {
-            WifiAddress.get(this, network)
-        }
+        val network = trackedWifiNetwork ?: WifiAddress.activeWifiNetwork(this)
+        val address = network?.let { WifiAddress.get(this, it) } ?: WifiAddress.get(this)
         if (address == null) {
             closeActiveServer()
             activeAddress = null
             reusingHealthyListener = false
-            ServerRuntime.update("waitingForWifi", clearAddress = true)
+            ServerRuntime.update(
+                "waitingForWifi",
+                clearAddress = true,
+                serviceRunning = true,
+                listenerRunning = false,
+                wifiConnected = network != null || address != null,
+                recoveryStatus = "waiting_for_wifi",
+            )
             return
         }
 
@@ -181,11 +449,21 @@ class HttpServerService : Service() {
                 ServerHealthCheck.probe(address, SERVER_PORT, network) == ListenerProbe.HEALTHY
             if (stopping) return
             if (isHealthy) {
-                ServerRuntime.update("running", address)
+                retryCount = 0
+                ServerRuntime.update(
+                    "running",
+                    address,
+                    serviceRunning = true,
+                    listenerRunning = true,
+                    wifiConnected = true,
+                    recoveryStatus = "healthy",
+                )
                 return
             }
+            Log.w(TAG, "Listener failed health check; closing it before recovery")
             closeActiveServer()
         } else if (currentServer != null) {
+            Log.i(TAG, "Wi-Fi address changed; rebinding the HTTP listener")
             closeActiveServer()
         }
 
@@ -194,7 +472,15 @@ class HttpServerService : Service() {
                 ServerHealthCheck.probe(address, SERVER_PORT, network) == ListenerProbe.HEALTHY
             if (stopping) return
             if (isHealthy) {
-                ServerRuntime.update("running", address)
+                retryCount = 0
+                ServerRuntime.update(
+                    "running",
+                    address,
+                    serviceRunning = true,
+                    listenerRunning = true,
+                    wifiConnected = true,
+                    recoveryStatus = "healthy",
+                )
                 return
             }
             reusingHealthyListener = false
@@ -206,7 +492,16 @@ class HttpServerService : Service() {
             ListenerProbe.HEALTHY -> {
                 activeAddress = address
                 reusingHealthyListener = true
-                ServerRuntime.update("running", address)
+                retryCount = 0
+                Log.i(TAG, "Reusing the healthy HTTP listener on port $SERVER_PORT")
+                ServerRuntime.update(
+                    "running",
+                    address,
+                    serviceRunning = true,
+                    listenerRunning = true,
+                    wifiConnected = true,
+                    recoveryStatus = "healthy",
+                )
                 return
             }
             ListenerProbe.OCCUPIED -> {
@@ -222,6 +517,7 @@ class HttpServerService : Service() {
         }
 
         try {
+            Log.i(TAG, "Starting HTTP listener on ${address.hostAddress}:$SERVER_PORT")
             val server = EmbeddedHttpServer(this, address, SERVER_PORT)
             server.start()
             if (stopping) {
@@ -241,13 +537,29 @@ class HttpServerService : Service() {
                 closeActiveServer()
                 throw IOException("The new HTTP listener failed its /health check.")
             }
-            ServerRuntime.update("running", address)
+            retryCount = 0
+            ServerRuntime.update(
+                "running",
+                address,
+                serviceRunning = true,
+                listenerRunning = true,
+                wifiConnected = true,
+                recoveryStatus = "healthy",
+            )
             monitorServer(server)
         } catch (error: BindException) {
             if (ServerHealthCheck.probe(address, SERVER_PORT, network) == ListenerProbe.HEALTHY) {
                 activeAddress = address
                 reusingHealthyListener = true
-                ServerRuntime.update("running", address)
+                retryCount = 0
+                ServerRuntime.update(
+                    "running",
+                    address,
+                    serviceRunning = true,
+                    listenerRunning = true,
+                    wifiConnected = true,
+                    recoveryStatus = "healthy",
+                )
                 return
             }
             failAndRetry(
@@ -272,6 +584,7 @@ class HttpServerService : Service() {
                 Thread.currentThread().interrupt()
             }
             if (!stopping && activeServer === server) {
+                Log.e(TAG, "HTTP listener accept thread terminated unexpectedly")
                 mainHandler.post {
                     if (!stopping && activeServer === server) {
                         try {
@@ -302,15 +615,32 @@ class HttpServerService : Service() {
         if (stopping || !ServerPreferences.serverEnabled(this)) return
         Log.e(TAG, "HTTP server recovery failed", error)
         val message = error.localizedMessage ?: "Unable to start the HTTP server."
-        ServerRuntime.update("error", address, message)
+        ServerRuntime.update(
+            "error",
+            address,
+            message,
+            serviceRunning = true,
+            listenerRunning = false,
+            wifiConnected = trackedWifiNetwork != null || WifiAddress.activeWifiNetwork(this) != null,
+            recoveryStatus = "retrying",
+        )
         mainHandler.post {
             if (stopping || !ServerPreferences.serverEnabled(this)) return@post
             if (retryCount >= MAX_RETRIES) {
                 Log.e(TAG, "HTTP server recovery stopped after $MAX_RETRIES retries")
+                ServerRuntime.update(
+                    "error",
+                    address,
+                    message,
+                    serviceRunning = true,
+                    listenerRunning = false,
+                    recoveryStatus = "retry_limit_reached",
+                )
                 return@post
             }
             val delay = RETRY_BASE_DELAY_MILLIS shl retryCount
             retryCount += 1
+            Log.i(TAG, "Scheduling listener recovery attempt $retryCount in ${delay}ms")
             cancelRetry()
             val retry = Runnable {
                 retryRunnable = null
@@ -324,6 +654,14 @@ class HttpServerService : Service() {
     private fun cancelRetry() {
         retryRunnable?.let(mainHandler::removeCallbacks)
         retryRunnable = null
+    }
+
+    @Synchronized
+    private fun stopServer() {
+        cancelRetry()
+        closeActiveServer()
+        activeAddress = null
+        reusingHealthyListener = false
     }
 
     private fun closeActiveServer() {
@@ -344,8 +682,17 @@ class HttpServerService : Service() {
     }
 
     companion object {
-        private const val TAG = "DroidFileService"
+        internal const val ACTION_START = "com.example.droidfileserver.START_SERVER"
+        internal const val ACTION_STOP = "com.example.droidfileserver.STOP_SERVER"
+        internal const val ACTION_BOOT_START = "com.example.droidfileserver.BOOT_START_SERVER"
+
+        private const val TAG = "CalculatorServer"
+        private const val NOTIFICATION_CHANNEL = "droidfile_server_foreground"
+        private const val NOTIFICATION_ID = 8080
+        private const val OPEN_APP_REQUEST = 8081
+        private const val STOP_SERVER_REQUEST = 8082
         private const val MAX_RETRIES = 5
         private const val RETRY_BASE_DELAY_MILLIS = 1_000L
+        private const val HEALTH_CHECK_INTERVAL_MILLIS = 30_000L
     }
 }

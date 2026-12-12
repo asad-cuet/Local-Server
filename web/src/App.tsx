@@ -46,14 +46,19 @@ function isImageEntry(entry: FileEntry): boolean {
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
-    credentials: 'same-origin',
-    ...init,
-    headers: {
-      ...(init?.body instanceof File ? {} : { 'Content-Type': 'application/json' }),
-      ...init?.headers,
-    },
-  })
+  let response: Response
+  try {
+    response = await fetch(url, {
+      credentials: 'same-origin',
+      ...init,
+      headers: {
+        ...(init?.body instanceof File ? {} : { 'Content-Type': 'application/json' }),
+        ...init?.headers,
+      },
+    })
+  } catch {
+    throw new NetworkUnavailableError('The phone is temporarily unreachable.')
+  }
 
   let envelope: ApiEnvelope<T>
   try {
@@ -65,6 +70,12 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(envelope.message || `Request failed (${response.status}).`)
   }
   return envelope.data
+}
+
+class NetworkUnavailableError extends Error {}
+
+function isNetworkUnavailable(cause: unknown): boolean {
+  return cause instanceof NetworkUnavailableError
 }
 
 function formatSize(bytes: number | null): string {
@@ -109,6 +120,7 @@ function App() {
   const [loadingMore, setLoadingMore] = useState(false)
   const [mutating, setMutating] = useState(false)
   const [error, setError] = useState('')
+  const [networkUnavailable, setNetworkUnavailable] = useState(false)
   const [notice, setNotice] = useState('')
   const [view, setView] = useState<'list' | 'grid'>('list')
   const [sortOption, setSortOption] = useState<SortOption>('newest')
@@ -128,7 +140,10 @@ function App() {
         }
       })
       .catch((cause: unknown) => {
-        if (active) setError(errorMessage(cause))
+        if (active) {
+          setError(errorMessage(cause))
+          setNetworkUnavailable(isNetworkUnavailable(cause))
+        }
       })
     return () => {
       active = false
@@ -165,6 +180,7 @@ function App() {
         setItems([])
         setTotal(0)
         setError(errorMessage(cause))
+        setNetworkUnavailable(isNetworkUnavailable(cause))
       })
       .finally(() => {
         if (active) setLoading(false)
@@ -173,6 +189,40 @@ function App() {
       active = false
     }
   }, [storage?.accessible, currentPath, activeSearch, sortOption])
+
+  useEffect(() => {
+    let active = true
+    async function checkConnection() {
+      try {
+        const response = await fetch('/health', {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        })
+        if (!active || !response.ok || !networkUnavailable) return
+        const status = await request<StorageStatus>('/api/v1/storage/status')
+        if (!active) return
+        setStorage(status)
+        setNetworkUnavailable(false)
+        setError('')
+        setRootRefresh((version) => version + 1)
+      } catch (cause) {
+        if (active && (isNetworkUnavailable(cause) || cause instanceof TypeError)) {
+          setNetworkUnavailable(true)
+        }
+      }
+    }
+
+    const interval = window.setInterval(
+      checkConnection,
+      networkUnavailable ? 3000 : 15000,
+    )
+    window.addEventListener('online', checkConnection)
+    return () => {
+      active = false
+      window.clearInterval(interval)
+      window.removeEventListener('online', checkConnection)
+    }
+  }, [networkUnavailable])
 
   useEffect(() => {
     if (!storage?.accessible) return
@@ -256,6 +306,7 @@ function App() {
       setSearchTruncated(page.truncated ?? false)
     } catch (cause) {
       setError(errorMessage(cause))
+      setNetworkUnavailable(isNetworkUnavailable(cause))
     } finally {
       setLoadingMore(false)
     }
@@ -285,7 +336,10 @@ function App() {
         setSearchTruncated(page.truncated ?? false)
         setError('')
       })
-      .catch((cause) => setError(errorMessage(cause)))
+      .catch((cause) => {
+        setError(errorMessage(cause))
+        setNetworkUnavailable(isNetworkUnavailable(cause))
+      })
       .finally(() => setLoading(false))
   }
 
@@ -330,6 +384,7 @@ function App() {
       refresh()
     } catch (cause) {
       setError(errorMessage(cause))
+      setNetworkUnavailable(isNetworkUnavailable(cause))
     } finally {
       setMutating(false)
     }
@@ -533,6 +588,11 @@ function App() {
             <div className="error-banner" role="alert">
               <span>{error}</span>
               <button onClick={() => setError('')} aria-label="Dismiss error">×</button>
+            </div>
+          )}
+          {networkUnavailable && (
+            <div className="error-banner" role="status">
+              <span>Connection lost. Retrying automatically while the server is available.</span>
             </div>
           )}
           {notice && <div className="notice-banner" role="status">{notice}</div>}

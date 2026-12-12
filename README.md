@@ -5,12 +5,11 @@ SAF-backed storage access, and a React browser file manager.
 
 ## HTTP server milestone
 
-The Android background service listens on port `8080`, bound only to the
-phone's active private Wi-Fi IPv4 address. The server starts automatically
-when the app opens and Wi-Fi is available, and it monitors Wi-Fi availability
-and address changes while Android keeps the service running. Returning to the
-app triggers a native listener health check and recovery. The dashboard shows
-the IP, URL, server status, and controls to start and stop the service.
+The native Android foreground service owns the HTTP listener on port `8080`,
+independently of Flutter's `MainActivity`. It binds only to the phone's active
+private Wi-Fi IPv4 address and monitors Wi-Fi availability and address changes.
+The dashboard reports native service/listener health, Wi-Fi state, recovery
+status, and the current IP, URL, and port.
 The server serves the bundled browser file manager at `/`, exposes `/health`,
 and provides authenticated file APIs under `/api/v1`.
 
@@ -70,14 +69,17 @@ provider.
 ## Run and test
 
 1. Connect the Android phone and Windows PC to the same Wi-Fi network.
-2. Install and launch the app. The server starts automatically when Wi-Fi is
-   available; **Start Server** can also enable it after a manual stop.
+2. Install and launch the app. The server is enabled by default and starts
+   while Calculator is open; **Start Server** enables it again after a manual
+   stop. Enable **Keep File Server running in the background** and
+   **Auto-start after reboot** in the dashboard for background operation.
 3. Use the dashboard's access URL in Windows Chrome.
 4. Enter the credentials above when Chrome prompts.
 5. To test the health route, open `http://<phone-ip>:8080/health` in Chrome.
    It should return `{"status":"ok","service":"DroidFile Server"}`.
 6. Tap **Stop Server** to shut down the listener and release port `8080`.
-   A manual stop disables automatic recovery until **Start Server** is tapped.
+   A manual stop    disables service recovery and reboot restoration until **Start Server** is
+   tapped again.
 
 If another listener occupies port `8080`, the app first checks its authenticated
 health endpoint. A healthy DroidFile listener is reused; an unrecognized or
@@ -107,32 +109,70 @@ client. The standalone Vite dev server is not connected to the phone's SAF API.
 
 ## Android permissions and current limits
 
-The server uses a regular, non-foreground Android `Service`; it does not create
-notifications or notification channels. Wi-Fi network callbacks monitor
-connectivity and trigger an idempotent health check/rebind. Recovery attempts
-use bounded exponential backoff; network changes and returning to the app
-trigger a fresh attempt. A healthy existing DroidFile listener on port `8080`
-is reused rather than bound a second time.
+The server runs in a native foreground service with one ongoing notification
+and a **Stop Server** action. It uses Android's `connectedDevice` foreground
+service type because it serves file transfers to external devices over the
+local network; it does not claim camera, location, or other unrelated types.
+The foreground service owns the single listener, performs authenticated HTTP
+health probes, rejects unrecognized port-8080 listeners, and closes its socket
+before rebinding. Wi-Fi/network changes and listener failures use serialized
+reconciliation with bounded exponential backoff.
 
-The dashboard offers an optional, disabled-by-default **Auto-start after
-reboot** setting. When enabled and the server has not been manually disabled,
-the boot receiver makes a best-effort attempt to start the regular service and
-wait for Wi-Fi.
+The dashboard offers **Keep File Server running in the background**,
+**Auto-start after reboot**, and **Recover after Wi-Fi reconnects** settings.
+Preferences are stored in Android `SharedPreferences`. Reboot restoration is
+disabled by default and attempted only when auto-start is enabled and the
+server has not been manually stopped. Disabling background operation stops the
+service when Calculator leaves the foreground.
 
-Android may restrict or stop ordinary background services after the app leaves
-the foreground. If Android terminates the whole process, the service is
-`START_NOT_STICKY`; automatic recovery is attempted when the app is opened
-again, but a notification-free app cannot guarantee execution while suspended
-or after process termination. Android or a device manufacturer may also block
-boot/background service startup. No foreground service or notifications are
-used, and WorkManager is not used because a persistent HTTP listener is not a
-bounded background job.
+Android may still stop a foreground service, delay boot broadcasts, or restrict
+startup because of user force-stop, battery saver, app standby, or manufacturer
+policies. Android 12+ restricts background foreground-service starts; boot
+startup is an OS exemption subject to type-specific rules, and Android 15+
+does not permit boot receivers to start several foreground-service types such
+as `dataSync`. This listener uses `connectedDevice`, not `dataSync`, to avoid
+the Android 15 data-sync time limit and boot ban. Android 14+ requires the
+foreground-service type permission and Android 13+ notification permission.
+If notification permission is denied, Android still manages the foreground
+service notification in system UI, but it may not appear in the notification
+drawer. The dashboard reports permission state and offers a permission prompt.
 
-The app does not request notification permission or fall back to a foreground
-service. On launch it removes the legacy server notification and channel from
-older app versions. The server requires an active Wi-Fi connection with a
-private IPv4 address. File access is granted by the Android folder picker and
-does not use broad `MANAGE_EXTERNAL_STORAGE` access.
+Automatic startup is best-effort, not guaranteed. On the connected HONOR
+MTN-NX1 (Android API 37), a real reboot with default HONOR launch management
+left the service unavailable for three minutes. System logs reported
+`HwMtmBroadcastResourceManager: BootProxy ... com.example.droidfileserver :
+don't meet cpuload`. After allowing manual startup, a second reboot started
+the foreground service and port `8080` in about 45 seconds without opening
+Calculator. HONOR still logged its boot-proxy delay.
+
+On HONOR/MagicOS, open **Settings > Apps > Calculator > Power usage details >
+Launch settings**, turn off **Manage automatically**, and enable
+**Auto-launch**, **Secondary launch**, and **Run in background**. Menu names
+vary by software version. Then start the server once from Calculator and
+repeat the reboot test. The app records the Android boot count and reports
+when boot startup has not yet been observed; opening Calculator starts and
+reconciles the server. Android cannot override a manufacturer policy that
+suppresses or delays the receiver.
+
+A force-stopped app generally cannot receive boot broadcasts until the user
+launches it again. Swiping Calculator from recents is not a force-stop; the
+foreground service should remain active. Opening the dashboard also requests
+a fresh native health reconciliation. Android 16's job quotas do not apply to
+this service because it does not use JobScheduler or WorkManager, but normal
+OS and vendor process-management policies still apply.
+
+Inspect native diagnostics with:
+
+```powershell
+adb logcat -s CalculatorServer
+adb shell dumpsys activity services com.example.droidfileserver
+adb shell cat /proc/net/tcp6
+```
+
+The server requires an active Wi-Fi connection with a private IPv4 address.
+File access is granted by the Android folder picker and does not use broad
+`MANAGE_EXTERNAL_STORAGE` access. Camera access/streaming is not part of this
+file server; switching to another app does not stop the native service.
 
 
 http://192.168.1.xxx:8080/

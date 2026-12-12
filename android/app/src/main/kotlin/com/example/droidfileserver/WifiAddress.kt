@@ -14,9 +14,21 @@ internal object WifiAddress {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
         val connectivityManager =
             context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val activeNetwork = connectivityManager.activeNetwork
+        if (activeNetwork != null &&
+            connectivityManager.getNetworkCapabilities(activeNetwork)
+                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        ) {
+            return activeNetwork
+        }
         return connectivityManager.allNetworks.firstOrNull { network ->
             connectivityManager.getNetworkCapabilities(network)
-                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                connectivityManager.getLinkProperties(network)
+                    ?.linkAddresses
+                    ?.any { linkAddress ->
+                        (linkAddress.address as? Inet4Address)?.let(::isPrivateIpv4) == true
+                    } == true
         }
     }
 
