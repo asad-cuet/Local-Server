@@ -1354,7 +1354,7 @@ class _ServerDashboardState extends State<ServerDashboard>
               Icons.cloud_done_outlined,
               color: theme.colorScheme.primary,
             ),
-            title: const Text('Keep File Server running in the background'),
+            title: const Text('Keep Calculator running in the background'),
             subtitle: const Text(
               'Keep the foreground service active when Calculator is closed. Disable to stop it when Calculator leaves the foreground.',
             ),

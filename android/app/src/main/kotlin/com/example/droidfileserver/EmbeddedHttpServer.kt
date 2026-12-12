@@ -396,7 +396,7 @@ internal class EmbeddedHttpServer(
               <body>
                 <main>
                   <div class="mark" aria-hidden="true">▰</div>
-                  <h1>DroidFile Server is Running</h1>
+                  <h1>Calculator Server is Running</h1>
                   <p>The local server is reachable. Choose a shared folder in the Android app to browse files.</p>
                   <div class="badge"><span class="dot"></span>Connected</div>
                 </main>

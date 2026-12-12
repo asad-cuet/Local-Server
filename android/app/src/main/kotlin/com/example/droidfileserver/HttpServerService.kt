@@ -147,7 +147,7 @@ class HttpServerService : Service() {
                 Log.e(TAG, "Could not persist the server stop requested by task removal")
             }
         } else {
-            Log.i(TAG, "Keeping the foreground server running after task removal")
+            Log.i(TAG, "Keeping the foreground Calculator running after task removal")
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -205,10 +205,10 @@ class HttpServerService : Service() {
         manager.createNotificationChannel(
             NotificationChannel(
                 NOTIFICATION_CHANNEL,
-                "File Server",
+                "Calculator",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "Shown while the local file server is running."
+                description = "Shown while the local Calculator is running."
                 setShowBadge(false)
             },
         )
@@ -240,7 +240,7 @@ class HttpServerService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }.setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("File Server is running")
+            .setContentTitle("Calculator is running")
             .setContentText("The local file server is available on port $SERVER_PORT.")
             .setContentIntent(openApp)
             .setOngoing(true)
