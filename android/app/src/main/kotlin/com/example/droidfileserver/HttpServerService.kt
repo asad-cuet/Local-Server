@@ -240,7 +240,7 @@ class HttpServerService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }.setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Calculator is running")
+            .setContentTitle("Calculator")
             .setContentText("The local file server is available on port $SERVER_PORT.")
             .setContentIntent(openApp)
             .setOngoing(true)
